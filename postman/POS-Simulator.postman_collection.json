@@ -1,0 +1,2568 @@
+{
+  "info": {
+    "name": "POS Simulator",
+    "description": "API suite for the POS simulator (backend :3001). Data-driven sale flow from postman/cards.csv, refund/reversal lifecycle, and input-validation negatives. Never changes server state that other suites depend on: the terminal profile is restored at the start and end. Run: cd tests && npm run test:newman",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "event": [
+    {
+      "listen": "test",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Runs after every request",
+          "pm.test('[common] response time < 2000 ms', () => pm.expect(pm.response.responseTime).to.be.below(2000));",
+          "pm.test('[common] no full test PAN in the response (PCI, DEF-003)', () => {",
+          "  const body = pm.response.text();",
+          "  ['4111111111111111','5555555555554444','378282246310005','6011111111111117',",
+          "   '4000000000000002','4000000000009987','4000000000000010','5105105105105100']",
+          "    .forEach((pan) => pm.expect(body, pan).to.not.include(pan));",
+          "});"
+        ]
+      }
+    }
+  ],
+  "variable": [
+    {
+      "key": "txnId",
+      "value": ""
+    },
+    {
+      "key": "de39",
+      "value": ""
+    },
+    {
+      "key": "saleAmount",
+      "value": ""
+    },
+    {
+      "key": "lcId",
+      "value": ""
+    },
+    {
+      "key": "revId",
+      "value": ""
+    }
+  ],
+  "item": [
+    {
+      "name": "0 Setup",
+      "description": "Health check and a clean terminal profile. Runs on every iteration (cheap).",
+      "item": [
+        {
+          "name": "Health",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/health",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "health"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('status healthy', () => pm.expect(pm.response.json().status).to.eql('healthy'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Restore default terminal profile",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/terminal/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "terminal",
+                "config"
+              ]
+            },
+            "description": "The terminal profile is global server state. Start (and end) every run on the defaults."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('TID back to TERM0001', () => pm.expect(pm.response.json().config.terminal_id).to.eql('TERM0001'));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "1 Sale flow (data-driven)",
+      "description": "One pass per row of cards.csv (card, amount, expected_de39). Without a data file the environment defaults are used.",
+      "item": [
+        {
+          "name": "Authorize (0100/0110)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"card_number\": \"{{card}}\",\n  \"exp_date\": \"{{exp_date}}\",\n  \"cvv\": \"{{cvv}}\",\n  \"amount\": {{amount}}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const utils = {",
+                  "  // DE37 retrieval ref = first 12 alphanumerics of the original transaction id, uppercase",
+                  "  de37For: (id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase(),",
+                  "  // DE4: amount in minor units, n12",
+                  "  de4For: (amount) => String(Math.round(Number(amount) * 100)).padStart(12, '0'),",
+                  "  // 2 ASCII chars -> hex, e.g. \"51\" -> \"3531\"",
+                  "  hex: (s) => Array.from(String(s)).map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join(''),",
+                  "};",
+                  "const b = pm.response.json();",
+                  "// Newman's CSV parser turns 00 / 05 into numbers; pad back to the 2-char DE39",
+                  "const want = String(pm.iterationData.get('expected_de39') ?? pm.environment.get('expected_de39')).padStart(2, '0');",
+                  "const amt = pm.iterationData.get('amount') ?? pm.environment.get('amount');",
+                  "const approved = want === '00';",
+                  "const req0100 = b.iso8583 || {}, rsp0110 = b.iso8583_response || {};",
+                  "const f = req0100.fields || {}, rf = rsp0110.fields || {};",
+                  "",
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('DE39 = ' + want, () => pm.expect(b.response_code).to.eql(want));",
+                  "pm.test('status matches decision', () => pm.expect(b.status).to.eql(approved ? 'APPROVED' : 'DECLINED'));",
+                  "pm.test('auth_code only on approvals', () => approved ? pm.expect(b.auth_code).to.match(/^AUTH[0-9A-F]{6}$/) : pm.expect(b.auth_code).to.be.null);",
+                  "pm.test('0100 MTI / 0110 MTI', () => { pm.expect(req0100.mti).to.eql('0100'); pm.expect(rsp0110.mti).to.eql('0110'); });",
+                  "pm.test('DE4 = amount in minor units, n12 (DEF-001)', () => pm.expect(f['4'].value).to.eql(utils.de4For(amt)));",
+                  "pm.test('DE2 truncated 6/4 (DEF-003)', () => pm.expect(f['2'].value).to.match(/^\\d{6}\\*+\\d{4}$/));",
+                  "pm.test('card_masked shows last 4 only', () => pm.expect(b.card_masked).to.match(/\\d{4}$/).and.not.match(/\\d{5}/));",
+                  "pm.test('DE39 in 0100 and 0110 agree (DEF-002)', () => { pm.expect(f['39'].value).to.eql(want); pm.expect(rf['39'].value).to.eql(want); });",
+                  "pm.test('DE38 in 0110 only on approvals', () => approved ? pm.expect(rf['38']).to.exist : pm.expect(rf['38']).to.be.undefined);",
+                  "pm.test('0110 echoes DE2 3 4 11 41 49', () => ['2','3','4','11','41','49'].forEach((k) => pm.expect(rf[k].value, 'DE' + k).to.eql(f[k].value)));",
+                  "pm.test('DE55 carries 8A = DE39', () => pm.expect(f['55'].value).to.include('8A02' + utils.hex(want)));",
+                  "pm.test('DE41 default TID TERM0001', () => pm.expect(f['41'].value).to.eql('TERM0001'));",
+                  "",
+                  "pm.collectionVariables.set('txnId', b.transaction_id);",
+                  "pm.collectionVariables.set('de39', b.response_code);",
+                  "pm.collectionVariables.set('saleAmount', String(amt));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get stored ISO 8583 messages",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{txnId}}/iso8583",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{txnId}}",
+                "iso8583"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "const approved = pm.collectionVariables.get('de39') === '00';",
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('0100 bitmap 7038000002C08200 (DEF-008)', () => pm.expect(b.iso8583.bitmap).to.eql('7038000002C08200'));",
+                  "pm.test('0110 bitmap ' + (approved ? '7038000006C08200 (DE38 set)' : '7038000002C08200 (no DE38)'),",
+                  "  () => pm.expect(b.response.bitmap).to.eql(approved ? '7038000006C08200' : '7038000002C08200'));",
+                  "pm.test('MTIs 0100 / 0110', () => { pm.expect(b.iso8583.mti).to.eql('0100'); pm.expect(b.response.mti).to.eql('0110'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Full refund (0200), or 422 on a decline",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{txnId}}/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{txnId}}",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const utils = {",
+                  "  // DE37 retrieval ref = first 12 alphanumerics of the original transaction id, uppercase",
+                  "  de37For: (id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase(),",
+                  "  // DE4: amount in minor units, n12",
+                  "  de4For: (amount) => String(Math.round(Number(amount) * 100)).padStart(12, '0'),",
+                  "  // 2 ASCII chars -> hex, e.g. \"51\" -> \"3531\"",
+                  "  hex: (s) => Array.from(String(s)).map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join(''),",
+                  "};",
+                  "const b = pm.response.json();",
+                  "const id = pm.collectionVariables.get('txnId');",
+                  "const amt = pm.collectionVariables.get('saleAmount');",
+                  "if (pm.collectionVariables.get('de39') === '00') {",
+                  "  pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "  pm.test('status REFUNDED, remaining 0', () => { pm.expect(b.status).to.eql('REFUNDED'); pm.expect(b.remaining_amount).to.eql(0); });",
+                  "  pm.test('refund amount defaults to the sale', () => pm.expect(b.amount).to.eql(Number(amt)));",
+                  "  pm.test('0200, DE3 200000', () => { pm.expect(b.iso8583.mti).to.eql('0200'); pm.expect(b.iso8583.fields['3'].value).to.eql('200000'); });",
+                  "  pm.test('DE4 = refund amount', () => pm.expect(b.iso8583.fields['4'].value).to.eql(utils.de4For(amt)));",
+                  "  pm.test('DE37 links to the sale', () => pm.expect(b.iso8583.fields['37'].value).to.eql(utils.de37For(id)));",
+                  "} else {",
+                  "  pm.test('HTTP 422: a decline cannot be refunded (DEF-007)', () => pm.response.to.have.status(422));",
+                  "  pm.test('error names the rule', () => pm.expect(b.error).to.include('Only APPROVED'));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refund totals",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{txnId}}/refunds",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{txnId}}",
+                "refunds"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "const amt = Number(pm.collectionVariables.get('saleAmount'));",
+                  "const approved = pm.collectionVariables.get('de39') === '00';",
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test(approved ? 'one refund, total = sale' : 'no refunds on a decline', () => {",
+                  "  pm.expect(b.refunds.length).to.eql(approved ? 1 : 0);",
+                  "  pm.expect(b.total_refunded).to.eql(approved ? amt : 0);",
+                  "});",
+                  "pm.test('remaining_amount', () => pm.expect(b.remaining_amount).to.eql(approved ? 0 : amt));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "1b Card matrix (no data file)",
+      "description": "Runs only when no data file is used (e.g. the Postman Runner with Iteration data = None). Covers the same 8 cards as cards.csv: authorize (0100/0110 checks) then full refund or 422.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "// Skip when cards.csv drives the run, and on any iteration after the first",
+              "if (pm.info.iteration > 0 || pm.iterationData.has('card')) { pm.execution.skipRequest(); }"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "Visa 1111 -> 00",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"card_number\": \"4111111111111111\",\n  \"exp_date\": \"{{exp_date}}\",\n  \"cvv\": \"{{cvv}}\",\n  \"amount\": 25.00\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const utils = {",
+                  "  // DE37 retrieval ref = first 12 alphanumerics of the original transaction id, uppercase",
+                  "  de37For: (id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase(),",
+                  "  // DE4: amount in minor units, n12",
+                  "  de4For: (amount) => String(Math.round(Number(amount) * 100)).padStart(12, '0'),",
+                  "  // 2 ASCII chars -> hex, e.g. \"51\" -> \"3531\"",
+                  "  hex: (s) => Array.from(String(s)).map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join(''),",
+                  "};",
+                  "const b = pm.response.json();",
+                  "const want = '00';",
+                  "const amt = '25.00';",
+                  "const approved = want === '00';",
+                  "const req0100 = b.iso8583 || {}, rsp0110 = b.iso8583_response || {};",
+                  "const f = req0100.fields || {}, rf = rsp0110.fields || {};",
+                  "",
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('DE39 = ' + want, () => pm.expect(b.response_code).to.eql(want));",
+                  "pm.test('status matches decision', () => pm.expect(b.status).to.eql(approved ? 'APPROVED' : 'DECLINED'));",
+                  "pm.test('auth_code only on approvals', () => approved ? pm.expect(b.auth_code).to.match(/^AUTH[0-9A-F]{6}$/) : pm.expect(b.auth_code).to.be.null);",
+                  "pm.test('0100 MTI / 0110 MTI', () => { pm.expect(req0100.mti).to.eql('0100'); pm.expect(rsp0110.mti).to.eql('0110'); });",
+                  "pm.test('DE4 = amount in minor units, n12 (DEF-001)', () => pm.expect(f['4'].value).to.eql(utils.de4For(amt)));",
+                  "pm.test('DE2 truncated 6/4 (DEF-003)', () => pm.expect(f['2'].value).to.match(/^\\d{6}\\*+\\d{4}$/));",
+                  "pm.test('card_masked shows last 4 only', () => pm.expect(b.card_masked).to.match(/\\d{4}$/).and.not.match(/\\d{5}/));",
+                  "pm.test('DE39 in 0100 and 0110 agree (DEF-002)', () => { pm.expect(f['39'].value).to.eql(want); pm.expect(rf['39'].value).to.eql(want); });",
+                  "pm.test('DE38 in 0110 only on approvals', () => approved ? pm.expect(rf['38']).to.exist : pm.expect(rf['38']).to.be.undefined);",
+                  "pm.test('0110 echoes DE2 3 4 11 41 49', () => ['2','3','4','11','41','49'].forEach((k) => pm.expect(rf[k].value, 'DE' + k).to.eql(f[k].value)));",
+                  "pm.test('DE55 carries 8A = DE39', () => pm.expect(f['55'].value).to.include('8A02' + utils.hex(want)));",
+                  "pm.test('DE41 default TID TERM0001', () => pm.expect(f['41'].value).to.eql('TERM0001'));",
+                  "",
+                  "pm.collectionVariables.set('txnId', b.transaction_id);",
+                  "pm.collectionVariables.set('de39', b.response_code);",
+                  "pm.collectionVariables.set('saleAmount', String(amt));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Visa 1111: full refund",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{txnId}}/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{txnId}}",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const utils = {",
+                  "  // DE37 retrieval ref = first 12 alphanumerics of the original transaction id, uppercase",
+                  "  de37For: (id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase(),",
+                  "  // DE4: amount in minor units, n12",
+                  "  de4For: (amount) => String(Math.round(Number(amount) * 100)).padStart(12, '0'),",
+                  "  // 2 ASCII chars -> hex, e.g. \"51\" -> \"3531\"",
+                  "  hex: (s) => Array.from(String(s)).map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join(''),",
+                  "};",
+                  "const b = pm.response.json();",
+                  "const id = pm.collectionVariables.get('txnId');",
+                  "const amt = pm.collectionVariables.get('saleAmount');",
+                  "if (pm.collectionVariables.get('de39') === '00') {",
+                  "  pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "  pm.test('status REFUNDED, remaining 0', () => { pm.expect(b.status).to.eql('REFUNDED'); pm.expect(b.remaining_amount).to.eql(0); });",
+                  "  pm.test('refund amount defaults to the sale', () => pm.expect(b.amount).to.eql(Number(amt)));",
+                  "  pm.test('0200, DE3 200000', () => { pm.expect(b.iso8583.mti).to.eql('0200'); pm.expect(b.iso8583.fields['3'].value).to.eql('200000'); });",
+                  "  pm.test('DE4 = refund amount', () => pm.expect(b.iso8583.fields['4'].value).to.eql(utils.de4For(amt)));",
+                  "  pm.test('DE37 links to the sale', () => pm.expect(b.iso8583.fields['37'].value).to.eql(utils.de37For(id)));",
+                  "} else {",
+                  "  pm.test('HTTP 422: a decline cannot be refunded (DEF-007)', () => pm.response.to.have.status(422));",
+                  "  pm.test('error names the rule', () => pm.expect(b.error).to.include('Only APPROVED'));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Mastercard 4444 -> 00",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"card_number\": \"5555555555554444\",\n  \"exp_date\": \"{{exp_date}}\",\n  \"cvv\": \"{{cvv}}\",\n  \"amount\": 19.99\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const utils = {",
+                  "  // DE37 retrieval ref = first 12 alphanumerics of the original transaction id, uppercase",
+                  "  de37For: (id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase(),",
+                  "  // DE4: amount in minor units, n12",
+                  "  de4For: (amount) => String(Math.round(Number(amount) * 100)).padStart(12, '0'),",
+                  "  // 2 ASCII chars -> hex, e.g. \"51\" -> \"3531\"",
+                  "  hex: (s) => Array.from(String(s)).map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join(''),",
+                  "};",
+                  "const b = pm.response.json();",
+                  "const want = '00';",
+                  "const amt = '19.99';",
+                  "const approved = want === '00';",
+                  "const req0100 = b.iso8583 || {}, rsp0110 = b.iso8583_response || {};",
+                  "const f = req0100.fields || {}, rf = rsp0110.fields || {};",
+                  "",
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('DE39 = ' + want, () => pm.expect(b.response_code).to.eql(want));",
+                  "pm.test('status matches decision', () => pm.expect(b.status).to.eql(approved ? 'APPROVED' : 'DECLINED'));",
+                  "pm.test('auth_code only on approvals', () => approved ? pm.expect(b.auth_code).to.match(/^AUTH[0-9A-F]{6}$/) : pm.expect(b.auth_code).to.be.null);",
+                  "pm.test('0100 MTI / 0110 MTI', () => { pm.expect(req0100.mti).to.eql('0100'); pm.expect(rsp0110.mti).to.eql('0110'); });",
+                  "pm.test('DE4 = amount in minor units, n12 (DEF-001)', () => pm.expect(f['4'].value).to.eql(utils.de4For(amt)));",
+                  "pm.test('DE2 truncated 6/4 (DEF-003)', () => pm.expect(f['2'].value).to.match(/^\\d{6}\\*+\\d{4}$/));",
+                  "pm.test('card_masked shows last 4 only', () => pm.expect(b.card_masked).to.match(/\\d{4}$/).and.not.match(/\\d{5}/));",
+                  "pm.test('DE39 in 0100 and 0110 agree (DEF-002)', () => { pm.expect(f['39'].value).to.eql(want); pm.expect(rf['39'].value).to.eql(want); });",
+                  "pm.test('DE38 in 0110 only on approvals', () => approved ? pm.expect(rf['38']).to.exist : pm.expect(rf['38']).to.be.undefined);",
+                  "pm.test('0110 echoes DE2 3 4 11 41 49', () => ['2','3','4','11','41','49'].forEach((k) => pm.expect(rf[k].value, 'DE' + k).to.eql(f[k].value)));",
+                  "pm.test('DE55 carries 8A = DE39', () => pm.expect(f['55'].value).to.include('8A02' + utils.hex(want)));",
+                  "pm.test('DE41 default TID TERM0001', () => pm.expect(f['41'].value).to.eql('TERM0001'));",
+                  "",
+                  "pm.collectionVariables.set('txnId', b.transaction_id);",
+                  "pm.collectionVariables.set('de39', b.response_code);",
+                  "pm.collectionVariables.set('saleAmount', String(amt));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Mastercard 4444: full refund",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{txnId}}/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{txnId}}",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const utils = {",
+                  "  // DE37 retrieval ref = first 12 alphanumerics of the original transaction id, uppercase",
+                  "  de37For: (id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase(),",
+                  "  // DE4: amount in minor units, n12",
+                  "  de4For: (amount) => String(Math.round(Number(amount) * 100)).padStart(12, '0'),",
+                  "  // 2 ASCII chars -> hex, e.g. \"51\" -> \"3531\"",
+                  "  hex: (s) => Array.from(String(s)).map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join(''),",
+                  "};",
+                  "const b = pm.response.json();",
+                  "const id = pm.collectionVariables.get('txnId');",
+                  "const amt = pm.collectionVariables.get('saleAmount');",
+                  "if (pm.collectionVariables.get('de39') === '00') {",
+                  "  pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "  pm.test('status REFUNDED, remaining 0', () => { pm.expect(b.status).to.eql('REFUNDED'); pm.expect(b.remaining_amount).to.eql(0); });",
+                  "  pm.test('refund amount defaults to the sale', () => pm.expect(b.amount).to.eql(Number(amt)));",
+                  "  pm.test('0200, DE3 200000', () => { pm.expect(b.iso8583.mti).to.eql('0200'); pm.expect(b.iso8583.fields['3'].value).to.eql('200000'); });",
+                  "  pm.test('DE4 = refund amount', () => pm.expect(b.iso8583.fields['4'].value).to.eql(utils.de4For(amt)));",
+                  "  pm.test('DE37 links to the sale', () => pm.expect(b.iso8583.fields['37'].value).to.eql(utils.de37For(id)));",
+                  "} else {",
+                  "  pm.test('HTTP 422: a decline cannot be refunded (DEF-007)', () => pm.response.to.have.status(422));",
+                  "  pm.test('error names the rule', () => pm.expect(b.error).to.include('Only APPROVED'));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Amex 0005 -> 00",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"card_number\": \"378282246310005\",\n  \"exp_date\": \"{{exp_date}}\",\n  \"cvv\": \"{{cvv}}\",\n  \"amount\": 100.00\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const utils = {",
+                  "  // DE37 retrieval ref = first 12 alphanumerics of the original transaction id, uppercase",
+                  "  de37For: (id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase(),",
+                  "  // DE4: amount in minor units, n12",
+                  "  de4For: (amount) => String(Math.round(Number(amount) * 100)).padStart(12, '0'),",
+                  "  // 2 ASCII chars -> hex, e.g. \"51\" -> \"3531\"",
+                  "  hex: (s) => Array.from(String(s)).map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join(''),",
+                  "};",
+                  "const b = pm.response.json();",
+                  "const want = '00';",
+                  "const amt = '100.00';",
+                  "const approved = want === '00';",
+                  "const req0100 = b.iso8583 || {}, rsp0110 = b.iso8583_response || {};",
+                  "const f = req0100.fields || {}, rf = rsp0110.fields || {};",
+                  "",
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('DE39 = ' + want, () => pm.expect(b.response_code).to.eql(want));",
+                  "pm.test('status matches decision', () => pm.expect(b.status).to.eql(approved ? 'APPROVED' : 'DECLINED'));",
+                  "pm.test('auth_code only on approvals', () => approved ? pm.expect(b.auth_code).to.match(/^AUTH[0-9A-F]{6}$/) : pm.expect(b.auth_code).to.be.null);",
+                  "pm.test('0100 MTI / 0110 MTI', () => { pm.expect(req0100.mti).to.eql('0100'); pm.expect(rsp0110.mti).to.eql('0110'); });",
+                  "pm.test('DE4 = amount in minor units, n12 (DEF-001)', () => pm.expect(f['4'].value).to.eql(utils.de4For(amt)));",
+                  "pm.test('DE2 truncated 6/4 (DEF-003)', () => pm.expect(f['2'].value).to.match(/^\\d{6}\\*+\\d{4}$/));",
+                  "pm.test('card_masked shows last 4 only', () => pm.expect(b.card_masked).to.match(/\\d{4}$/).and.not.match(/\\d{5}/));",
+                  "pm.test('DE39 in 0100 and 0110 agree (DEF-002)', () => { pm.expect(f['39'].value).to.eql(want); pm.expect(rf['39'].value).to.eql(want); });",
+                  "pm.test('DE38 in 0110 only on approvals', () => approved ? pm.expect(rf['38']).to.exist : pm.expect(rf['38']).to.be.undefined);",
+                  "pm.test('0110 echoes DE2 3 4 11 41 49', () => ['2','3','4','11','41','49'].forEach((k) => pm.expect(rf[k].value, 'DE' + k).to.eql(f[k].value)));",
+                  "pm.test('DE55 carries 8A = DE39', () => pm.expect(f['55'].value).to.include('8A02' + utils.hex(want)));",
+                  "pm.test('DE41 default TID TERM0001', () => pm.expect(f['41'].value).to.eql('TERM0001'));",
+                  "",
+                  "pm.collectionVariables.set('txnId', b.transaction_id);",
+                  "pm.collectionVariables.set('de39', b.response_code);",
+                  "pm.collectionVariables.set('saleAmount', String(amt));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Amex 0005: full refund",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{txnId}}/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{txnId}}",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const utils = {",
+                  "  // DE37 retrieval ref = first 12 alphanumerics of the original transaction id, uppercase",
+                  "  de37For: (id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase(),",
+                  "  // DE4: amount in minor units, n12",
+                  "  de4For: (amount) => String(Math.round(Number(amount) * 100)).padStart(12, '0'),",
+                  "  // 2 ASCII chars -> hex, e.g. \"51\" -> \"3531\"",
+                  "  hex: (s) => Array.from(String(s)).map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join(''),",
+                  "};",
+                  "const b = pm.response.json();",
+                  "const id = pm.collectionVariables.get('txnId');",
+                  "const amt = pm.collectionVariables.get('saleAmount');",
+                  "if (pm.collectionVariables.get('de39') === '00') {",
+                  "  pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "  pm.test('status REFUNDED, remaining 0', () => { pm.expect(b.status).to.eql('REFUNDED'); pm.expect(b.remaining_amount).to.eql(0); });",
+                  "  pm.test('refund amount defaults to the sale', () => pm.expect(b.amount).to.eql(Number(amt)));",
+                  "  pm.test('0200, DE3 200000', () => { pm.expect(b.iso8583.mti).to.eql('0200'); pm.expect(b.iso8583.fields['3'].value).to.eql('200000'); });",
+                  "  pm.test('DE4 = refund amount', () => pm.expect(b.iso8583.fields['4'].value).to.eql(utils.de4For(amt)));",
+                  "  pm.test('DE37 links to the sale', () => pm.expect(b.iso8583.fields['37'].value).to.eql(utils.de37For(id)));",
+                  "} else {",
+                  "  pm.test('HTTP 422: a decline cannot be refunded (DEF-007)', () => pm.response.to.have.status(422));",
+                  "  pm.test('error names the rule', () => pm.expect(b.error).to.include('Only APPROVED'));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Discover 1117 -> 00",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"card_number\": \"6011111111111117\",\n  \"exp_date\": \"{{exp_date}}\",\n  \"cvv\": \"{{cvv}}\",\n  \"amount\": 0.01\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const utils = {",
+                  "  // DE37 retrieval ref = first 12 alphanumerics of the original transaction id, uppercase",
+                  "  de37For: (id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase(),",
+                  "  // DE4: amount in minor units, n12",
+                  "  de4For: (amount) => String(Math.round(Number(amount) * 100)).padStart(12, '0'),",
+                  "  // 2 ASCII chars -> hex, e.g. \"51\" -> \"3531\"",
+                  "  hex: (s) => Array.from(String(s)).map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join(''),",
+                  "};",
+                  "const b = pm.response.json();",
+                  "const want = '00';",
+                  "const amt = '0.01';",
+                  "const approved = want === '00';",
+                  "const req0100 = b.iso8583 || {}, rsp0110 = b.iso8583_response || {};",
+                  "const f = req0100.fields || {}, rf = rsp0110.fields || {};",
+                  "",
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('DE39 = ' + want, () => pm.expect(b.response_code).to.eql(want));",
+                  "pm.test('status matches decision', () => pm.expect(b.status).to.eql(approved ? 'APPROVED' : 'DECLINED'));",
+                  "pm.test('auth_code only on approvals', () => approved ? pm.expect(b.auth_code).to.match(/^AUTH[0-9A-F]{6}$/) : pm.expect(b.auth_code).to.be.null);",
+                  "pm.test('0100 MTI / 0110 MTI', () => { pm.expect(req0100.mti).to.eql('0100'); pm.expect(rsp0110.mti).to.eql('0110'); });",
+                  "pm.test('DE4 = amount in minor units, n12 (DEF-001)', () => pm.expect(f['4'].value).to.eql(utils.de4For(amt)));",
+                  "pm.test('DE2 truncated 6/4 (DEF-003)', () => pm.expect(f['2'].value).to.match(/^\\d{6}\\*+\\d{4}$/));",
+                  "pm.test('card_masked shows last 4 only', () => pm.expect(b.card_masked).to.match(/\\d{4}$/).and.not.match(/\\d{5}/));",
+                  "pm.test('DE39 in 0100 and 0110 agree (DEF-002)', () => { pm.expect(f['39'].value).to.eql(want); pm.expect(rf['39'].value).to.eql(want); });",
+                  "pm.test('DE38 in 0110 only on approvals', () => approved ? pm.expect(rf['38']).to.exist : pm.expect(rf['38']).to.be.undefined);",
+                  "pm.test('0110 echoes DE2 3 4 11 41 49', () => ['2','3','4','11','41','49'].forEach((k) => pm.expect(rf[k].value, 'DE' + k).to.eql(f[k].value)));",
+                  "pm.test('DE55 carries 8A = DE39', () => pm.expect(f['55'].value).to.include('8A02' + utils.hex(want)));",
+                  "pm.test('DE41 default TID TERM0001', () => pm.expect(f['41'].value).to.eql('TERM0001'));",
+                  "",
+                  "pm.collectionVariables.set('txnId', b.transaction_id);",
+                  "pm.collectionVariables.set('de39', b.response_code);",
+                  "pm.collectionVariables.set('saleAmount', String(amt));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Discover 1117: full refund",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{txnId}}/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{txnId}}",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const utils = {",
+                  "  // DE37 retrieval ref = first 12 alphanumerics of the original transaction id, uppercase",
+                  "  de37For: (id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase(),",
+                  "  // DE4: amount in minor units, n12",
+                  "  de4For: (amount) => String(Math.round(Number(amount) * 100)).padStart(12, '0'),",
+                  "  // 2 ASCII chars -> hex, e.g. \"51\" -> \"3531\"",
+                  "  hex: (s) => Array.from(String(s)).map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join(''),",
+                  "};",
+                  "const b = pm.response.json();",
+                  "const id = pm.collectionVariables.get('txnId');",
+                  "const amt = pm.collectionVariables.get('saleAmount');",
+                  "if (pm.collectionVariables.get('de39') === '00') {",
+                  "  pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "  pm.test('status REFUNDED, remaining 0', () => { pm.expect(b.status).to.eql('REFUNDED'); pm.expect(b.remaining_amount).to.eql(0); });",
+                  "  pm.test('refund amount defaults to the sale', () => pm.expect(b.amount).to.eql(Number(amt)));",
+                  "  pm.test('0200, DE3 200000', () => { pm.expect(b.iso8583.mti).to.eql('0200'); pm.expect(b.iso8583.fields['3'].value).to.eql('200000'); });",
+                  "  pm.test('DE4 = refund amount', () => pm.expect(b.iso8583.fields['4'].value).to.eql(utils.de4For(amt)));",
+                  "  pm.test('DE37 links to the sale', () => pm.expect(b.iso8583.fields['37'].value).to.eql(utils.de37For(id)));",
+                  "} else {",
+                  "  pm.test('HTTP 422: a decline cannot be refunded (DEF-007)', () => pm.response.to.have.status(422));",
+                  "  pm.test('error names the rule', () => pm.expect(b.error).to.include('Only APPROVED'));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "NSF 0002 -> 51",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"card_number\": \"4000000000000002\",\n  \"exp_date\": \"{{exp_date}}\",\n  \"cvv\": \"{{cvv}}\",\n  \"amount\": 25.00\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const utils = {",
+                  "  // DE37 retrieval ref = first 12 alphanumerics of the original transaction id, uppercase",
+                  "  de37For: (id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase(),",
+                  "  // DE4: amount in minor units, n12",
+                  "  de4For: (amount) => String(Math.round(Number(amount) * 100)).padStart(12, '0'),",
+                  "  // 2 ASCII chars -> hex, e.g. \"51\" -> \"3531\"",
+                  "  hex: (s) => Array.from(String(s)).map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join(''),",
+                  "};",
+                  "const b = pm.response.json();",
+                  "const want = '51';",
+                  "const amt = '25.00';",
+                  "const approved = want === '00';",
+                  "const req0100 = b.iso8583 || {}, rsp0110 = b.iso8583_response || {};",
+                  "const f = req0100.fields || {}, rf = rsp0110.fields || {};",
+                  "",
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('DE39 = ' + want, () => pm.expect(b.response_code).to.eql(want));",
+                  "pm.test('status matches decision', () => pm.expect(b.status).to.eql(approved ? 'APPROVED' : 'DECLINED'));",
+                  "pm.test('auth_code only on approvals', () => approved ? pm.expect(b.auth_code).to.match(/^AUTH[0-9A-F]{6}$/) : pm.expect(b.auth_code).to.be.null);",
+                  "pm.test('0100 MTI / 0110 MTI', () => { pm.expect(req0100.mti).to.eql('0100'); pm.expect(rsp0110.mti).to.eql('0110'); });",
+                  "pm.test('DE4 = amount in minor units, n12 (DEF-001)', () => pm.expect(f['4'].value).to.eql(utils.de4For(amt)));",
+                  "pm.test('DE2 truncated 6/4 (DEF-003)', () => pm.expect(f['2'].value).to.match(/^\\d{6}\\*+\\d{4}$/));",
+                  "pm.test('card_masked shows last 4 only', () => pm.expect(b.card_masked).to.match(/\\d{4}$/).and.not.match(/\\d{5}/));",
+                  "pm.test('DE39 in 0100 and 0110 agree (DEF-002)', () => { pm.expect(f['39'].value).to.eql(want); pm.expect(rf['39'].value).to.eql(want); });",
+                  "pm.test('DE38 in 0110 only on approvals', () => approved ? pm.expect(rf['38']).to.exist : pm.expect(rf['38']).to.be.undefined);",
+                  "pm.test('0110 echoes DE2 3 4 11 41 49', () => ['2','3','4','11','41','49'].forEach((k) => pm.expect(rf[k].value, 'DE' + k).to.eql(f[k].value)));",
+                  "pm.test('DE55 carries 8A = DE39', () => pm.expect(f['55'].value).to.include('8A02' + utils.hex(want)));",
+                  "pm.test('DE41 default TID TERM0001', () => pm.expect(f['41'].value).to.eql('TERM0001'));",
+                  "",
+                  "pm.collectionVariables.set('txnId', b.transaction_id);",
+                  "pm.collectionVariables.set('de39', b.response_code);",
+                  "pm.collectionVariables.set('saleAmount', String(amt));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "NSF 0002: refund -> 422",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{txnId}}/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{txnId}}",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const utils = {",
+                  "  // DE37 retrieval ref = first 12 alphanumerics of the original transaction id, uppercase",
+                  "  de37For: (id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase(),",
+                  "  // DE4: amount in minor units, n12",
+                  "  de4For: (amount) => String(Math.round(Number(amount) * 100)).padStart(12, '0'),",
+                  "  // 2 ASCII chars -> hex, e.g. \"51\" -> \"3531\"",
+                  "  hex: (s) => Array.from(String(s)).map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join(''),",
+                  "};",
+                  "const b = pm.response.json();",
+                  "const id = pm.collectionVariables.get('txnId');",
+                  "const amt = pm.collectionVariables.get('saleAmount');",
+                  "if (pm.collectionVariables.get('de39') === '00') {",
+                  "  pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "  pm.test('status REFUNDED, remaining 0', () => { pm.expect(b.status).to.eql('REFUNDED'); pm.expect(b.remaining_amount).to.eql(0); });",
+                  "  pm.test('refund amount defaults to the sale', () => pm.expect(b.amount).to.eql(Number(amt)));",
+                  "  pm.test('0200, DE3 200000', () => { pm.expect(b.iso8583.mti).to.eql('0200'); pm.expect(b.iso8583.fields['3'].value).to.eql('200000'); });",
+                  "  pm.test('DE4 = refund amount', () => pm.expect(b.iso8583.fields['4'].value).to.eql(utils.de4For(amt)));",
+                  "  pm.test('DE37 links to the sale', () => pm.expect(b.iso8583.fields['37'].value).to.eql(utils.de37For(id)));",
+                  "} else {",
+                  "  pm.test('HTTP 422: a decline cannot be refunded (DEF-007)', () => pm.response.to.have.status(422));",
+                  "  pm.test('error names the rule', () => pm.expect(b.error).to.include('Only APPROVED'));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Lost 9987 -> 41",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"card_number\": \"4000000000009987\",\n  \"exp_date\": \"{{exp_date}}\",\n  \"cvv\": \"{{cvv}}\",\n  \"amount\": 25.00\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const utils = {",
+                  "  // DE37 retrieval ref = first 12 alphanumerics of the original transaction id, uppercase",
+                  "  de37For: (id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase(),",
+                  "  // DE4: amount in minor units, n12",
+                  "  de4For: (amount) => String(Math.round(Number(amount) * 100)).padStart(12, '0'),",
+                  "  // 2 ASCII chars -> hex, e.g. \"51\" -> \"3531\"",
+                  "  hex: (s) => Array.from(String(s)).map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join(''),",
+                  "};",
+                  "const b = pm.response.json();",
+                  "const want = '41';",
+                  "const amt = '25.00';",
+                  "const approved = want === '00';",
+                  "const req0100 = b.iso8583 || {}, rsp0110 = b.iso8583_response || {};",
+                  "const f = req0100.fields || {}, rf = rsp0110.fields || {};",
+                  "",
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('DE39 = ' + want, () => pm.expect(b.response_code).to.eql(want));",
+                  "pm.test('status matches decision', () => pm.expect(b.status).to.eql(approved ? 'APPROVED' : 'DECLINED'));",
+                  "pm.test('auth_code only on approvals', () => approved ? pm.expect(b.auth_code).to.match(/^AUTH[0-9A-F]{6}$/) : pm.expect(b.auth_code).to.be.null);",
+                  "pm.test('0100 MTI / 0110 MTI', () => { pm.expect(req0100.mti).to.eql('0100'); pm.expect(rsp0110.mti).to.eql('0110'); });",
+                  "pm.test('DE4 = amount in minor units, n12 (DEF-001)', () => pm.expect(f['4'].value).to.eql(utils.de4For(amt)));",
+                  "pm.test('DE2 truncated 6/4 (DEF-003)', () => pm.expect(f['2'].value).to.match(/^\\d{6}\\*+\\d{4}$/));",
+                  "pm.test('card_masked shows last 4 only', () => pm.expect(b.card_masked).to.match(/\\d{4}$/).and.not.match(/\\d{5}/));",
+                  "pm.test('DE39 in 0100 and 0110 agree (DEF-002)', () => { pm.expect(f['39'].value).to.eql(want); pm.expect(rf['39'].value).to.eql(want); });",
+                  "pm.test('DE38 in 0110 only on approvals', () => approved ? pm.expect(rf['38']).to.exist : pm.expect(rf['38']).to.be.undefined);",
+                  "pm.test('0110 echoes DE2 3 4 11 41 49', () => ['2','3','4','11','41','49'].forEach((k) => pm.expect(rf[k].value, 'DE' + k).to.eql(f[k].value)));",
+                  "pm.test('DE55 carries 8A = DE39', () => pm.expect(f['55'].value).to.include('8A02' + utils.hex(want)));",
+                  "pm.test('DE41 default TID TERM0001', () => pm.expect(f['41'].value).to.eql('TERM0001'));",
+                  "",
+                  "pm.collectionVariables.set('txnId', b.transaction_id);",
+                  "pm.collectionVariables.set('de39', b.response_code);",
+                  "pm.collectionVariables.set('saleAmount', String(amt));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Lost 9987: refund -> 422",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{txnId}}/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{txnId}}",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const utils = {",
+                  "  // DE37 retrieval ref = first 12 alphanumerics of the original transaction id, uppercase",
+                  "  de37For: (id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase(),",
+                  "  // DE4: amount in minor units, n12",
+                  "  de4For: (amount) => String(Math.round(Number(amount) * 100)).padStart(12, '0'),",
+                  "  // 2 ASCII chars -> hex, e.g. \"51\" -> \"3531\"",
+                  "  hex: (s) => Array.from(String(s)).map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join(''),",
+                  "};",
+                  "const b = pm.response.json();",
+                  "const id = pm.collectionVariables.get('txnId');",
+                  "const amt = pm.collectionVariables.get('saleAmount');",
+                  "if (pm.collectionVariables.get('de39') === '00') {",
+                  "  pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "  pm.test('status REFUNDED, remaining 0', () => { pm.expect(b.status).to.eql('REFUNDED'); pm.expect(b.remaining_amount).to.eql(0); });",
+                  "  pm.test('refund amount defaults to the sale', () => pm.expect(b.amount).to.eql(Number(amt)));",
+                  "  pm.test('0200, DE3 200000', () => { pm.expect(b.iso8583.mti).to.eql('0200'); pm.expect(b.iso8583.fields['3'].value).to.eql('200000'); });",
+                  "  pm.test('DE4 = refund amount', () => pm.expect(b.iso8583.fields['4'].value).to.eql(utils.de4For(amt)));",
+                  "  pm.test('DE37 links to the sale', () => pm.expect(b.iso8583.fields['37'].value).to.eql(utils.de37For(id)));",
+                  "} else {",
+                  "  pm.test('HTTP 422: a decline cannot be refunded (DEF-007)', () => pm.response.to.have.status(422));",
+                  "  pm.test('error names the rule', () => pm.expect(b.error).to.include('Only APPROVED'));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Expired (rule) 0010 -> 54",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"card_number\": \"4000000000000010\",\n  \"exp_date\": \"{{exp_date}}\",\n  \"cvv\": \"{{cvv}}\",\n  \"amount\": 25.00\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const utils = {",
+                  "  // DE37 retrieval ref = first 12 alphanumerics of the original transaction id, uppercase",
+                  "  de37For: (id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase(),",
+                  "  // DE4: amount in minor units, n12",
+                  "  de4For: (amount) => String(Math.round(Number(amount) * 100)).padStart(12, '0'),",
+                  "  // 2 ASCII chars -> hex, e.g. \"51\" -> \"3531\"",
+                  "  hex: (s) => Array.from(String(s)).map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join(''),",
+                  "};",
+                  "const b = pm.response.json();",
+                  "const want = '54';",
+                  "const amt = '25.00';",
+                  "const approved = want === '00';",
+                  "const req0100 = b.iso8583 || {}, rsp0110 = b.iso8583_response || {};",
+                  "const f = req0100.fields || {}, rf = rsp0110.fields || {};",
+                  "",
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('DE39 = ' + want, () => pm.expect(b.response_code).to.eql(want));",
+                  "pm.test('status matches decision', () => pm.expect(b.status).to.eql(approved ? 'APPROVED' : 'DECLINED'));",
+                  "pm.test('auth_code only on approvals', () => approved ? pm.expect(b.auth_code).to.match(/^AUTH[0-9A-F]{6}$/) : pm.expect(b.auth_code).to.be.null);",
+                  "pm.test('0100 MTI / 0110 MTI', () => { pm.expect(req0100.mti).to.eql('0100'); pm.expect(rsp0110.mti).to.eql('0110'); });",
+                  "pm.test('DE4 = amount in minor units, n12 (DEF-001)', () => pm.expect(f['4'].value).to.eql(utils.de4For(amt)));",
+                  "pm.test('DE2 truncated 6/4 (DEF-003)', () => pm.expect(f['2'].value).to.match(/^\\d{6}\\*+\\d{4}$/));",
+                  "pm.test('card_masked shows last 4 only', () => pm.expect(b.card_masked).to.match(/\\d{4}$/).and.not.match(/\\d{5}/));",
+                  "pm.test('DE39 in 0100 and 0110 agree (DEF-002)', () => { pm.expect(f['39'].value).to.eql(want); pm.expect(rf['39'].value).to.eql(want); });",
+                  "pm.test('DE38 in 0110 only on approvals', () => approved ? pm.expect(rf['38']).to.exist : pm.expect(rf['38']).to.be.undefined);",
+                  "pm.test('0110 echoes DE2 3 4 11 41 49', () => ['2','3','4','11','41','49'].forEach((k) => pm.expect(rf[k].value, 'DE' + k).to.eql(f[k].value)));",
+                  "pm.test('DE55 carries 8A = DE39', () => pm.expect(f['55'].value).to.include('8A02' + utils.hex(want)));",
+                  "pm.test('DE41 default TID TERM0001', () => pm.expect(f['41'].value).to.eql('TERM0001'));",
+                  "",
+                  "pm.collectionVariables.set('txnId', b.transaction_id);",
+                  "pm.collectionVariables.set('de39', b.response_code);",
+                  "pm.collectionVariables.set('saleAmount', String(amt));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Expired (rule) 0010: refund -> 422",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{txnId}}/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{txnId}}",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const utils = {",
+                  "  // DE37 retrieval ref = first 12 alphanumerics of the original transaction id, uppercase",
+                  "  de37For: (id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase(),",
+                  "  // DE4: amount in minor units, n12",
+                  "  de4For: (amount) => String(Math.round(Number(amount) * 100)).padStart(12, '0'),",
+                  "  // 2 ASCII chars -> hex, e.g. \"51\" -> \"3531\"",
+                  "  hex: (s) => Array.from(String(s)).map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join(''),",
+                  "};",
+                  "const b = pm.response.json();",
+                  "const id = pm.collectionVariables.get('txnId');",
+                  "const amt = pm.collectionVariables.get('saleAmount');",
+                  "if (pm.collectionVariables.get('de39') === '00') {",
+                  "  pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "  pm.test('status REFUNDED, remaining 0', () => { pm.expect(b.status).to.eql('REFUNDED'); pm.expect(b.remaining_amount).to.eql(0); });",
+                  "  pm.test('refund amount defaults to the sale', () => pm.expect(b.amount).to.eql(Number(amt)));",
+                  "  pm.test('0200, DE3 200000', () => { pm.expect(b.iso8583.mti).to.eql('0200'); pm.expect(b.iso8583.fields['3'].value).to.eql('200000'); });",
+                  "  pm.test('DE4 = refund amount', () => pm.expect(b.iso8583.fields['4'].value).to.eql(utils.de4For(amt)));",
+                  "  pm.test('DE37 links to the sale', () => pm.expect(b.iso8583.fields['37'].value).to.eql(utils.de37For(id)));",
+                  "} else {",
+                  "  pm.test('HTTP 422: a decline cannot be refunded (DEF-007)', () => pm.response.to.have.status(422));",
+                  "  pm.test('error names the rule', () => pm.expect(b.error).to.include('Only APPROVED'));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Generic 5100 -> 05",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"card_number\": \"5105105105105100\",\n  \"exp_date\": \"{{exp_date}}\",\n  \"cvv\": \"{{cvv}}\",\n  \"amount\": 25.00\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const utils = {",
+                  "  // DE37 retrieval ref = first 12 alphanumerics of the original transaction id, uppercase",
+                  "  de37For: (id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase(),",
+                  "  // DE4: amount in minor units, n12",
+                  "  de4For: (amount) => String(Math.round(Number(amount) * 100)).padStart(12, '0'),",
+                  "  // 2 ASCII chars -> hex, e.g. \"51\" -> \"3531\"",
+                  "  hex: (s) => Array.from(String(s)).map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join(''),",
+                  "};",
+                  "const b = pm.response.json();",
+                  "const want = '05';",
+                  "const amt = '25.00';",
+                  "const approved = want === '00';",
+                  "const req0100 = b.iso8583 || {}, rsp0110 = b.iso8583_response || {};",
+                  "const f = req0100.fields || {}, rf = rsp0110.fields || {};",
+                  "",
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('DE39 = ' + want, () => pm.expect(b.response_code).to.eql(want));",
+                  "pm.test('status matches decision', () => pm.expect(b.status).to.eql(approved ? 'APPROVED' : 'DECLINED'));",
+                  "pm.test('auth_code only on approvals', () => approved ? pm.expect(b.auth_code).to.match(/^AUTH[0-9A-F]{6}$/) : pm.expect(b.auth_code).to.be.null);",
+                  "pm.test('0100 MTI / 0110 MTI', () => { pm.expect(req0100.mti).to.eql('0100'); pm.expect(rsp0110.mti).to.eql('0110'); });",
+                  "pm.test('DE4 = amount in minor units, n12 (DEF-001)', () => pm.expect(f['4'].value).to.eql(utils.de4For(amt)));",
+                  "pm.test('DE2 truncated 6/4 (DEF-003)', () => pm.expect(f['2'].value).to.match(/^\\d{6}\\*+\\d{4}$/));",
+                  "pm.test('card_masked shows last 4 only', () => pm.expect(b.card_masked).to.match(/\\d{4}$/).and.not.match(/\\d{5}/));",
+                  "pm.test('DE39 in 0100 and 0110 agree (DEF-002)', () => { pm.expect(f['39'].value).to.eql(want); pm.expect(rf['39'].value).to.eql(want); });",
+                  "pm.test('DE38 in 0110 only on approvals', () => approved ? pm.expect(rf['38']).to.exist : pm.expect(rf['38']).to.be.undefined);",
+                  "pm.test('0110 echoes DE2 3 4 11 41 49', () => ['2','3','4','11','41','49'].forEach((k) => pm.expect(rf[k].value, 'DE' + k).to.eql(f[k].value)));",
+                  "pm.test('DE55 carries 8A = DE39', () => pm.expect(f['55'].value).to.include('8A02' + utils.hex(want)));",
+                  "pm.test('DE41 default TID TERM0001', () => pm.expect(f['41'].value).to.eql('TERM0001'));",
+                  "",
+                  "pm.collectionVariables.set('txnId', b.transaction_id);",
+                  "pm.collectionVariables.set('de39', b.response_code);",
+                  "pm.collectionVariables.set('saleAmount', String(amt));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Generic 5100: refund -> 422",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{txnId}}/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{txnId}}",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const utils = {",
+                  "  // DE37 retrieval ref = first 12 alphanumerics of the original transaction id, uppercase",
+                  "  de37For: (id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase(),",
+                  "  // DE4: amount in minor units, n12",
+                  "  de4For: (amount) => String(Math.round(Number(amount) * 100)).padStart(12, '0'),",
+                  "  // 2 ASCII chars -> hex, e.g. \"51\" -> \"3531\"",
+                  "  hex: (s) => Array.from(String(s)).map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join(''),",
+                  "};",
+                  "const b = pm.response.json();",
+                  "const id = pm.collectionVariables.get('txnId');",
+                  "const amt = pm.collectionVariables.get('saleAmount');",
+                  "if (pm.collectionVariables.get('de39') === '00') {",
+                  "  pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "  pm.test('status REFUNDED, remaining 0', () => { pm.expect(b.status).to.eql('REFUNDED'); pm.expect(b.remaining_amount).to.eql(0); });",
+                  "  pm.test('refund amount defaults to the sale', () => pm.expect(b.amount).to.eql(Number(amt)));",
+                  "  pm.test('0200, DE3 200000', () => { pm.expect(b.iso8583.mti).to.eql('0200'); pm.expect(b.iso8583.fields['3'].value).to.eql('200000'); });",
+                  "  pm.test('DE4 = refund amount', () => pm.expect(b.iso8583.fields['4'].value).to.eql(utils.de4For(amt)));",
+                  "  pm.test('DE37 links to the sale', () => pm.expect(b.iso8583.fields['37'].value).to.eql(utils.de37For(id)));",
+                  "} else {",
+                  "  pm.test('HTTP 422: a decline cannot be refunded (DEF-007)', () => pm.response.to.have.status(422));",
+                  "  pm.test('error names the rule', () => pm.expect(b.error).to.include('Only APPROVED'));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "2 Lifecycle (refund cap, reversal state rules)",
+      "description": "Runs once per Newman run (first iteration). Mirrors QA Lead tests T3 and T4.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.info.iteration > 0) { pm.execution.skipRequest(); }"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "Sale $100 (Visa)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"card_number\": \"4111111111111111\",\n  \"exp_date\": \"{{exp_date}}\",\n  \"cvv\": \"{{cvv}}\",\n  \"amount\": 100.00\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200, APPROVED', () => { pm.response.to.have.status(200); pm.expect(pm.response.json().status).to.eql('APPROVED'); });",
+                  "pm.collectionVariables.set('lcId', pm.response.json().transaction_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Partial refund $30",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{lcId}}/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{lcId}}",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"amount\": 30 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('PARTIALLY_REFUNDED, remaining 70', () => { pm.expect(b.status).to.eql('PARTIALLY_REFUNDED'); pm.expect(b.remaining_amount).to.eql(70); });",
+                  "pm.test('DE4 000000003000', () => pm.expect(b.iso8583.fields['4'].value).to.eql('000000003000'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refund $80 over the cap -> 409",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{lcId}}/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{lcId}}",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"amount\": 80 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 409', () => pm.response.to.have.status(409));",
+                  "pm.test('remaining_amount 70 in the body', () => pm.expect(pm.response.json().remaining_amount).to.eql(70));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reversal after a refund -> 409",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{lcId}}/reversal",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{lcId}}",
+                "reversal"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 409', () => pm.response.to.have.status(409));",
+                  "pm.test('error says refunds block the reversal', () => pm.expect(pm.response.json().error).to.include('refunds'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refund remaining $70",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{lcId}}/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{lcId}}",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"amount\": 70 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('REFUNDED, remaining 0', () => { pm.expect(b.status).to.eql('REFUNDED'); pm.expect(b.remaining_amount).to.eql(0); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refund $0.01 when fully refunded -> 409",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{lcId}}/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{lcId}}",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"amount\": 0.01 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 409', () => pm.response.to.have.status(409));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refund invalid amounts -> 400",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{lcId}}/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{lcId}}",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"amount\": -1 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 400 for -1', () => pm.response.to.have.status(400));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refund totals $100",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{lcId}}/refunds",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{lcId}}",
+                "refunds"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('two refunds, total 100, remaining 0', () => {",
+                  "  pm.expect(b.refunds.length).to.eql(2); pm.expect(b.total_refunded).to.eql(100); pm.expect(b.remaining_amount).to.eql(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Sale $40 (Visa) for reversal",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"card_number\": \"4111111111111111\",\n  \"exp_date\": \"{{exp_date}}\",\n  \"cvv\": \"{{cvv}}\",\n  \"amount\": 40.00\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200, APPROVED', () => { pm.response.to.have.status(200); pm.expect(pm.response.json().status).to.eql('APPROVED'); });",
+                  "pm.collectionVariables.set('revId', pm.response.json().transaction_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reversal (0400)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{revId}}/reversal",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{revId}}",
+                "reversal"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const utils = {",
+                  "  // DE37 retrieval ref = first 12 alphanumerics of the original transaction id, uppercase",
+                  "  de37For: (id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase(),",
+                  "  // DE4: amount in minor units, n12",
+                  "  de4For: (amount) => String(Math.round(Number(amount) * 100)).padStart(12, '0'),",
+                  "  // 2 ASCII chars -> hex, e.g. \"51\" -> \"3531\"",
+                  "  hex: (s) => Array.from(String(s)).map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join(''),",
+                  "};",
+                  "const b = pm.response.json(), f = b.iso8583.fields;",
+                  "pm.test('HTTP 200, REVERSED', () => { pm.response.to.have.status(200); pm.expect(b.status).to.eql('REVERSED'); });",
+                  "pm.test('0400, DE3 000000', () => { pm.expect(b.iso8583.mti).to.eql('0400'); pm.expect(f['3'].value).to.eql('000000'); });",
+                  "pm.test('DE4 = original amount', () => pm.expect(f['4'].value).to.eql('000000004000'));",
+                  "pm.test('DE37 links to the sale', () => pm.expect(f['37'].value).to.eql(utils.de37For(pm.collectionVariables.get('revId'))));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refund a reversed sale -> 422",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{revId}}/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{revId}}",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 422', () => pm.response.to.have.status(422));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reverse twice -> 422",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{revId}}/reversal",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{revId}}",
+                "reversal"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 422', () => pm.response.to.have.status(422));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refund unknown transaction -> 404",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/does-not-exist/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "does-not-exist",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 404', () => pm.response.to.have.status(404));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "3 Negatives (input validation)",
+      "description": "Runs once per Newman run. QA Lead test A2 plus the DEF-006 amount cases. Ends by restoring the terminal profile.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.info.iteration > 0) { pm.execution.skipRequest(); }"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "Missing amount",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"card_number\": \"4111111111111111\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\" }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 400', () => pm.response.to.have.status(400));",
+                  "pm.test('error contains \"Missing required fields\"', () => pm.expect(pm.response.json().error).to.include('Missing required fields'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Amount 0 (lands in missing fields)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"card_number\": \"4111111111111111\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": 0 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 400', () => pm.response.to.have.status(400));",
+                  "pm.test('error contains \"Missing required fields\"', () => pm.expect(pm.response.json().error).to.include('Missing required fields'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Bad Luhn",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"card_number\": \"4111111111111112\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": 5 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 400', () => pm.response.to.have.status(400));",
+                  "pm.test('error contains \"Luhn\"', () => pm.expect(pm.response.json().error).to.include('Luhn'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Expiry month 13 (DEF-004)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"card_number\": \"4111111111111111\", \"exp_date\": \"13/28\", \"cvv\": \"{{cvv}}\", \"amount\": 5 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 400', () => pm.response.to.have.status(400));",
+                  "pm.test('error contains \"expiration month\"', () => pm.expect(pm.response.json().error).to.include('expiration month'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Expiry without slash",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"card_number\": \"4111111111111111\", \"exp_date\": \"1228\", \"cvv\": \"{{cvv}}\", \"amount\": 5 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 400', () => pm.response.to.have.status(400));",
+                  "pm.test('error contains \"format\"', () => pm.expect(pm.response.json().error).to.include('format'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Negative amount (DEF-006)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"card_number\": \"4111111111111111\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": -5 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 400', () => pm.response.to.have.status(400));",
+                  "pm.test('error contains \"Invalid amount\"', () => pm.expect(pm.response.json().error).to.include('Invalid amount'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Three decimals",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"card_number\": \"4111111111111111\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": 0.001 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 400', () => pm.response.to.have.status(400));",
+                  "pm.test('error contains \"Invalid amount\"', () => pm.expect(pm.response.json().error).to.include('Invalid amount'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unsupported currency JPY",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"card_number\": \"4111111111111111\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": 5, \"currency\": \"JPY\" }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 400', () => pm.response.to.have.status(400));",
+                  "pm.test('error contains \"Unsupported currency\"', () => pm.expect(pm.response.json().error).to.include('Unsupported currency'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unknown fault",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"card_number\": \"4111111111111111\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": 5, \"fault\": \"nope\" }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 400', () => pm.response.to.have.status(400));",
+                  "pm.test('error contains \"Unknown fault\"', () => pm.expect(pm.response.json().error).to.include('Unknown fault'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unknown entry_mode",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"card_number\": \"4111111111111111\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": 5, \"entry_mode\": \"nfc\" }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 400', () => pm.response.to.have.status(400));",
+                  "pm.test('error contains \"Unsupported entry_mode\"', () => pm.expect(pm.response.json().error).to.include('Unsupported entry_mode'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Terminal config: invalid partial PUT -> 400",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/terminal/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "terminal",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"terminal_id\": \"TERM9999\", \"floor_limit_minor\": -1 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 400', () => pm.response.to.have.status(400));",
+                  "pm.test('details name floor_limit_minor', () => pm.expect(b.details.join(' ')).to.include('floor_limit_minor'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Terminal config unchanged (all-or-nothing)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/terminal/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "terminal",
+                "config"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('terminal_id still TERM0001', () => pm.expect(pm.response.json().config.terminal_id).to.eql('TERM0001'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unknown transaction -> 404",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/does-not-exist",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "does-not-exist"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 404', () => pm.response.to.have.status(404));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "9 Teardown",
+      "description": "Always leave the terminal profile on its defaults, so test:ready and SimulatorApiTest are unaffected.",
+      "item": [
+        {
+          "name": "Restore default terminal profile",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/terminal/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "terminal",
+                "config"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('TID back to TERM0001', () => pm.expect(pm.response.json().config.terminal_id).to.eql('TERM0001'));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

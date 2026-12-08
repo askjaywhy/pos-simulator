@@ -1,5 +1,6 @@
-# CI for the core simulator: guard self-tests + the Playwright ready suite on Linux.
-# The Java lab suite needs the Docker lab and is not run here.
+# CI for the core simulator: guard self-tests, the Playwright ready suite, and the
+# Postman/Newman API suite, each on its own Linux runner. The Java lab suite needs the
+# Docker lab and is not run here.
 #
 # Notes
 # - SIM_NOW is deliberately NOT set: expiry-date.spec.js builds "this month" and
@@ -8,6 +9,8 @@
 #   hidden by a rerun (same rule as the agent guard).
 # - --ignore-snapshots: the only visual baseline is Windows-rendered
 #   (terminal-empty-chromium-win32.png); add a Linux baseline before enforcing it here.
+# - The Newman job starts its own backend, so it never shares server state (transactions,
+#   terminal profile) with the Playwright job.
 name: CI
 
 on:
@@ -87,4 +90,45 @@ jobs:
         with:
           name: playwright-report
           path: tests/playwright-report/
+          retention-days: 14
+
+  newman:
+    name: Postman / Newman API suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Start backend (:3001)
+        run: |
+          (cd backend && node server.js > ../backend.log 2>&1 &)
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:3001/api/health > /dev/null; then echo "Backend up"; exit 0; fi
+            sleep 1
+          done
+          echo "Backend did not start"; cat backend.log; exit 1
+
+      - name: Run Newman (8 cards x sale flow, lifecycle, negatives)
+        working-directory: tests
+        run: npm run test:newman
+
+      - name: Backend log
+        if: always()
+        run: cat backend.log || true
+
+      - name: Upload Newman JUnit results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: newman-results
+          path: postman/results/
           retention-days: 14

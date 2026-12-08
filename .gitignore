@@ -26,5 +26,18 @@ Desktop.ini
 # One-time human approval for a snapshot update (consumed by shell-guard)
 .claude/approve-snapshot-update
 
+# Newman results (regenerated every run)
+postman/results/
+
+# Postman app (Git mode) local copies; the repo source of truth is postman/*.json + cards.csv
+.postman/
+postman/collections/
+postman/environments/
+postman/globals/
+postman/documents/
+postman/flows/
+postman/mocks/
+postman/specs/
+
 # Java test build output and reports (lab/java-tests)
 lab/java-tests/target/

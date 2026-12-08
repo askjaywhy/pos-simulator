@@ -8,6 +8,7 @@
     "test:debug": "playwright test --debug",
     "test:ready": "playwright test -c playwright.ready.config.js",
     "test:agent-ui": "playwright test ui/agent --reporter=list",
+    "test:newman": "npx --yes newman@6.2.3 run ../postman/POS-Simulator.postman_collection.json -e ../postman/POS-local.postman_environment.json -d ../postman/cards.csv -r cli,junit --reporter-junit-export ../postman/results/newman.xml",
     "test:guard": "node --test ../.claude/hooks/tests/guard.test.js ../.claude/hooks/tests/shell-guard.test.js",
     "report": "playwright show-report"
   },
