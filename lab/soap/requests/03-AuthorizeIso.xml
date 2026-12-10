@@ -1,0 +1,9 @@
+<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:cs="urn:poslab:cardservicing:v1">
+   <soapenv:Header/>
+   <soapenv:Body>
+      <!-- Send a packed 0100 through the POS simulator; get a packed 0110 back -->
+      <cs:AuthorizeIso>
+         <cs:Packed>PASTE_PACKED_MESSAGE</cs:Packed>
+      </cs:AuthorizeIso>
+   </soapenv:Body>
+</soapenv:Envelope>

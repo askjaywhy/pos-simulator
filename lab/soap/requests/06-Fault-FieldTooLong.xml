@@ -1,0 +1,10 @@
+<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:cs="urn:poslab:cardservicing:v1">
+   <soapenv:Header/>
+   <soapenv:Body>
+      <!-- Negative test: DE2 is LLVAR max 19 digits; expect a Client fault ISO_FIELD_LENGTH -->
+      <cs:PackIsoMessage>
+         <cs:Mti>0100</cs:Mti>
+         <cs:Field><cs:Number>2</cs:Number><cs:Value>41111111111111111111</cs:Value></cs:Field>
+      </cs:PackIsoMessage>
+   </soapenv:Body>
+</soapenv:Envelope>

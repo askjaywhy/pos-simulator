@@ -1,0 +1,8 @@
+<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:cs="urn:poslab:cardservicing:v1">
+   <soapenv:Header/>
+   <soapenv:Body>
+      <cs:CardInquiry>
+         <cs:CardLast4>9987</cs:CardLast4>
+      </cs:CardInquiry>
+   </soapenv:Body>
+</soapenv:Envelope>

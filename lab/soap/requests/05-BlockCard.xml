@@ -1,0 +1,10 @@
+<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:cs="urn:poslab:cardservicing:v1">
+   <soapenv:Header/>
+   <soapenv:Body>
+      <cs:BlockCard>
+         <cs:CardLast4>1117</cs:CardLast4>
+         <cs:Reason>Cardholder reported card lost</cs:Reason>
+         <cs:Analyst>soapui</cs:Analyst>
+      </cs:BlockCard>
+   </soapenv:Body>
+</soapenv:Envelope>

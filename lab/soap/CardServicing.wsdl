@@ -1,0 +1,230 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  POS Lab Card Servicing SOAP service (SOAP 1.1, document/literal wrapped).
+  Import into SoapUI with:  http://localhost:3003/soap/CardServicing?wsdl
+-->
+<wsdl:definitions name="CardServicing"
+    targetNamespace="urn:poslab:cardservicing:v1"
+    xmlns:tns="urn:poslab:cardservicing:v1"
+    xmlns:wsdl="http://schemas.xmlsoap.org/wsdl/"
+    xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"
+    xmlns:xs="http://www.w3.org/2001/XMLSchema">
+
+  <wsdl:types>
+    <xs:schema targetNamespace="urn:poslab:cardservicing:v1" elementFormDefault="qualified">
+
+      <xs:simpleType name="Mti">
+        <xs:restriction base="xs:string"><xs:pattern value="[0-9]{4}"/></xs:restriction>
+      </xs:simpleType>
+      <xs:simpleType name="CardLast4">
+        <xs:restriction base="xs:string"><xs:pattern value="[0-9]{4}"/></xs:restriction>
+      </xs:simpleType>
+      <xs:simpleType name="FieldNumber">
+        <xs:restriction base="xs:int"><xs:minInclusive value="2"/><xs:maxInclusive value="64"/></xs:restriction>
+      </xs:simpleType>
+
+      <xs:complexType name="IsoField">
+        <xs:sequence>
+          <xs:element name="Number" type="tns:FieldNumber"/>
+          <xs:element name="Value" type="xs:string"/>
+        </xs:sequence>
+      </xs:complexType>
+
+      <xs:complexType name="UnpackedField">
+        <xs:sequence>
+          <xs:element name="Number" type="tns:FieldNumber"/>
+          <xs:element name="Name" type="xs:string"/>
+          <xs:element name="Type" type="xs:string"/>
+          <xs:element name="Value" type="xs:string"/>
+        </xs:sequence>
+      </xs:complexType>
+
+      <xs:complexType name="CardBlock">
+        <xs:sequence>
+          <xs:element name="BlockId" type="xs:string"/>
+          <xs:element name="Reason" type="xs:string"/>
+          <xs:element name="Source" type="xs:string"/>
+          <xs:element name="BlockedAt" type="xs:string"/>
+        </xs:sequence>
+      </xs:complexType>
+
+      <!-- PackIsoMessage: structured fields in, packed ISO 8583 out -->
+      <xs:element name="PackIsoMessage">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="Mti" type="tns:Mti"/>
+            <xs:element name="Field" type="tns:IsoField" maxOccurs="unbounded"/>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+      <xs:element name="PackIsoMessageResponse">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="Packed" type="xs:string"/>
+            <xs:element name="PackedHex" type="xs:string"/>
+            <xs:element name="Bitmap" type="xs:string"/>
+            <xs:element name="Length" type="xs:int"/>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+
+      <!-- UnpackIsoMessage: packed ISO 8583 in (ASCII or hex), structured fields out. PAN is returned masked. -->
+      <xs:element name="UnpackIsoMessage">
+        <xs:complexType>
+          <xs:choice>
+            <xs:element name="Packed" type="xs:string"/>
+            <xs:element name="PackedHex" type="xs:string"/>
+          </xs:choice>
+        </xs:complexType>
+      </xs:element>
+      <xs:element name="UnpackIsoMessageResponse">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="Mti" type="tns:Mti"/>
+            <xs:element name="Bitmap" type="xs:string"/>
+            <xs:element name="Field" type="tns:UnpackedField" minOccurs="0" maxOccurs="unbounded"/>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+
+      <!-- AuthorizeIso: packed 0100 authorization request in, packed 0110 response out (via the POS simulator) -->
+      <xs:element name="AuthorizeIso">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="Packed" type="xs:string"/>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+      <xs:element name="AuthorizeIsoResponse">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="Packed" type="xs:string"/>
+            <xs:element name="Mti" type="tns:Mti"/>
+            <xs:element name="ResponseCode" type="xs:string"/>
+            <xs:element name="Status" type="xs:string"/>
+            <xs:element name="AuthCode" type="xs:string" minOccurs="0"/>
+            <xs:element name="TransactionId" type="xs:string"/>
+            <xs:element name="MaskedPan" type="xs:string"/>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+
+      <!-- CardInquiry: card servicing status from the risk service -->
+      <xs:element name="CardInquiry">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="CardLast4" type="tns:CardLast4"/>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+      <xs:element name="CardInquiryResponse">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="CardMasked" type="xs:string"/>
+            <xs:element name="Status" type="xs:string"/>
+            <xs:element name="Block" type="tns:CardBlock" minOccurs="0"/>
+            <xs:element name="OpenAlerts" type="xs:int"/>
+            <xs:element name="OpenDisputes" type="xs:int"/>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+
+      <!-- BlockCard: place a fraud block through the risk service -->
+      <xs:element name="BlockCard">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="CardLast4" type="tns:CardLast4"/>
+            <xs:element name="Reason" type="xs:string"/>
+            <xs:element name="Analyst" type="xs:string" minOccurs="0"/>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+      <xs:element name="BlockCardResponse">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="BlockId" type="xs:string"/>
+            <xs:element name="CardMasked" type="xs:string"/>
+            <xs:element name="Status" type="xs:string"/>
+            <xs:element name="BlockedAt" type="xs:string"/>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+
+      <!-- Fault detail for every operation -->
+      <xs:element name="ServiceFault">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="ErrorCode" type="xs:string"/>
+            <xs:element name="Message" type="xs:string"/>
+            <xs:element name="Field" type="xs:int" minOccurs="0"/>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+    </xs:schema>
+  </wsdl:types>
+
+  <wsdl:message name="PackIsoMessageIn"><wsdl:part name="parameters" element="tns:PackIsoMessage"/></wsdl:message>
+  <wsdl:message name="PackIsoMessageOut"><wsdl:part name="parameters" element="tns:PackIsoMessageResponse"/></wsdl:message>
+  <wsdl:message name="UnpackIsoMessageIn"><wsdl:part name="parameters" element="tns:UnpackIsoMessage"/></wsdl:message>
+  <wsdl:message name="UnpackIsoMessageOut"><wsdl:part name="parameters" element="tns:UnpackIsoMessageResponse"/></wsdl:message>
+  <wsdl:message name="AuthorizeIsoIn"><wsdl:part name="parameters" element="tns:AuthorizeIso"/></wsdl:message>
+  <wsdl:message name="AuthorizeIsoOut"><wsdl:part name="parameters" element="tns:AuthorizeIsoResponse"/></wsdl:message>
+  <wsdl:message name="CardInquiryIn"><wsdl:part name="parameters" element="tns:CardInquiry"/></wsdl:message>
+  <wsdl:message name="CardInquiryOut"><wsdl:part name="parameters" element="tns:CardInquiryResponse"/></wsdl:message>
+  <wsdl:message name="BlockCardIn"><wsdl:part name="parameters" element="tns:BlockCard"/></wsdl:message>
+  <wsdl:message name="BlockCardOut"><wsdl:part name="parameters" element="tns:BlockCardResponse"/></wsdl:message>
+  <wsdl:message name="ServiceFault"><wsdl:part name="fault" element="tns:ServiceFault"/></wsdl:message>
+
+  <wsdl:portType name="CardServicingPortType">
+    <wsdl:operation name="PackIsoMessage">
+      <wsdl:input message="tns:PackIsoMessageIn"/><wsdl:output message="tns:PackIsoMessageOut"/><wsdl:fault name="ServiceFault" message="tns:ServiceFault"/>
+    </wsdl:operation>
+    <wsdl:operation name="UnpackIsoMessage">
+      <wsdl:input message="tns:UnpackIsoMessageIn"/><wsdl:output message="tns:UnpackIsoMessageOut"/><wsdl:fault name="ServiceFault" message="tns:ServiceFault"/>
+    </wsdl:operation>
+    <wsdl:operation name="AuthorizeIso">
+      <wsdl:input message="tns:AuthorizeIsoIn"/><wsdl:output message="tns:AuthorizeIsoOut"/><wsdl:fault name="ServiceFault" message="tns:ServiceFault"/>
+    </wsdl:operation>
+    <wsdl:operation name="CardInquiry">
+      <wsdl:input message="tns:CardInquiryIn"/><wsdl:output message="tns:CardInquiryOut"/><wsdl:fault name="ServiceFault" message="tns:ServiceFault"/>
+    </wsdl:operation>
+    <wsdl:operation name="BlockCard">
+      <wsdl:input message="tns:BlockCardIn"/><wsdl:output message="tns:BlockCardOut"/><wsdl:fault name="ServiceFault" message="tns:ServiceFault"/>
+    </wsdl:operation>
+  </wsdl:portType>
+
+  <wsdl:binding name="CardServicingSoapBinding" type="tns:CardServicingPortType">
+    <soap:binding style="document" transport="http://schemas.xmlsoap.org/soap/http"/>
+    <wsdl:operation name="PackIsoMessage">
+      <soap:operation soapAction="urn:poslab:cardservicing:v1/PackIsoMessage"/>
+      <wsdl:input><soap:body use="literal"/></wsdl:input><wsdl:output><soap:body use="literal"/></wsdl:output>
+      <wsdl:fault name="ServiceFault"><soap:fault name="ServiceFault" use="literal"/></wsdl:fault>
+    </wsdl:operation>
+    <wsdl:operation name="UnpackIsoMessage">
+      <soap:operation soapAction="urn:poslab:cardservicing:v1/UnpackIsoMessage"/>
+      <wsdl:input><soap:body use="literal"/></wsdl:input><wsdl:output><soap:body use="literal"/></wsdl:output>
+      <wsdl:fault name="ServiceFault"><soap:fault name="ServiceFault" use="literal"/></wsdl:fault>
+    </wsdl:operation>
+    <wsdl:operation name="AuthorizeIso">
+      <soap:operation soapAction="urn:poslab:cardservicing:v1/AuthorizeIso"/>
+      <wsdl:input><soap:body use="literal"/></wsdl:input><wsdl:output><soap:body use="literal"/></wsdl:output>
+      <wsdl:fault name="ServiceFault"><soap:fault name="ServiceFault" use="literal"/></wsdl:fault>
+    </wsdl:operation>
+    <wsdl:operation name="CardInquiry">
+      <soap:operation soapAction="urn:poslab:cardservicing:v1/CardInquiry"/>
+      <wsdl:input><soap:body use="literal"/></wsdl:input><wsdl:output><soap:body use="literal"/></wsdl:output>
+      <wsdl:fault name="ServiceFault"><soap:fault name="ServiceFault" use="literal"/></wsdl:fault>
+    </wsdl:operation>
+    <wsdl:operation name="BlockCard">
+      <soap:operation soapAction="urn:poslab:cardservicing:v1/BlockCard"/>
+      <wsdl:input><soap:body use="literal"/></wsdl:input><wsdl:output><soap:body use="literal"/></wsdl:output>
+      <wsdl:fault name="ServiceFault"><soap:fault name="ServiceFault" use="literal"/></wsdl:fault>
+    </wsdl:operation>
+  </wsdl:binding>
+
+  <wsdl:service name="CardServicingService">
+    <wsdl:port name="CardServicingPort" binding="tns:CardServicingSoapBinding">
+      <soap:address location="{{SERVICE_URL}}"/>
+    </wsdl:port>
+  </wsdl:service>
+</wsdl:definitions>

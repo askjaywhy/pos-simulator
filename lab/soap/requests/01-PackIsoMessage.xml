@@ -1,0 +1,17 @@
+<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:cs="urn:poslab:cardservicing:v1">
+   <soapenv:Header/>
+   <soapenv:Body>
+      <!-- Build an 0100 authorization request from structured fields -->
+      <cs:PackIsoMessage>
+         <cs:Mti>0100</cs:Mti>
+         <cs:Field><cs:Number>2</cs:Number><cs:Value>4111111111111111</cs:Value></cs:Field>
+         <cs:Field><cs:Number>3</cs:Number><cs:Value>000000</cs:Value></cs:Field>
+         <cs:Field><cs:Number>4</cs:Number><cs:Value>000000001999</cs:Value></cs:Field>
+         <cs:Field><cs:Number>11</cs:Number><cs:Value>000123</cs:Value></cs:Field>
+         <cs:Field><cs:Number>14</cs:Number><cs:Value>2812</cs:Value></cs:Field>
+         <cs:Field><cs:Number>41</cs:Number><cs:Value>TERM0001</cs:Value></cs:Field>
+         <cs:Field><cs:Number>42</cs:Number><cs:Value>SOAPUI-STORE</cs:Value></cs:Field>
+         <cs:Field><cs:Number>49</cs:Number><cs:Value>840</cs:Value></cs:Field>
+      </cs:PackIsoMessage>
+   </soapenv:Body>
+</soapenv:Envelope>

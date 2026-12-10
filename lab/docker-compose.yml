@@ -14,7 +14,8 @@
 # Traffic: docker compose run --rm traffic
 # Verify:  docker compose run --rm verify
 # Fraud:   docker compose run --rm --build fraud-scenarios
-# Java:    docker compose run --rm java-tests          (REST Assured + Cucumber + Selenium)
+# Java:    docker compose run --rm java-tests          (REST Assured + Cucumber + Selenium + SOAP)
+# SOAP:    http://localhost:3003/soap/CardServicing?wsdl  (import into SoapUI)
 
 name: pos-lab
 
@@ -171,6 +172,22 @@ services:
       <<: *sim
       RISK_API: http://risk-service:3002/api
 
+  # Card Servicing SOAP service (SOAP 1.1): ISO 8583 pack/unpack, AuthorizeIso, CardInquiry, BlockCard.
+  # WSDL for SoapUI: http://localhost:3003/soap/CardServicing?wsdl
+  soap-service:
+    build: ./soap
+    container_name: pos-soap-service
+    ports:
+      - "3003:3003"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      <<: *sim
+      RISK_API: http://risk-service:3002/api
+    depends_on:
+      - risk-service
+    restart: unless-stopped
+
   # Selenium Grid with Chrome. Watch the browser live at http://localhost:7900 (no password)
   selenium:
     image: selenium/standalone-chrome:4.21.0
@@ -203,6 +220,7 @@ services:
       RISK_API: http://risk-service:3002/api
       CONSOLE_URL: http://risk-service:3002   # as the browser in the selenium container sees it
       SELENIUM_URL: http://selenium:4444
+      SOAP_URL: http://soap-service:3003/soap/CardServicing
     depends_on:
       - selenium
 

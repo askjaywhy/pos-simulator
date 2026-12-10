@@ -13,6 +13,9 @@ public final class Config {
     /** Risk service API, e.g. http://localhost:3002/api */
     public static final String RISK_API = env("RISK_API", "http://localhost:3002/api");
 
+    /** Card Servicing SOAP endpoint, e.g. http://localhost:3003/soap/CardServicing */
+    public static final String SOAP_URL = env("SOAP_URL", "http://localhost:3003/soap/CardServicing");
+
     /** Risk console URL as the browser sees it (from inside the Selenium container: http://risk-service:3002) */
     public static final String CONSOLE_URL = env("CONSOLE_URL", "http://localhost:3002");
 

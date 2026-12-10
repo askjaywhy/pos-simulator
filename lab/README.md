@@ -29,6 +29,7 @@ If scripts are blocked: `powershell -ExecutionPolicy Bypass -File .\Start-Lab.ps
 | Splunk dashboard | http://localhost:8000/en-US/app/pos_lab/pos_overview | admin / PosLab#2026 |
 | Kafka UI | http://localhost:8080 | none |
 | Risk console (fraud & disputes) | http://localhost:3002 | none |
+| SOAP service (WSDL) | http://localhost:3003/soap/CardServicing?wsdl | none |
 | Postgres | localhost:5432, database `poslab` | poslab / poslab |
 
 ## Everyday commands (from the `lab` folder)
@@ -139,9 +140,12 @@ docker compose run --rm java-tests mvn -B -ntp test -Dgroups=known-defect -Dexcl
 - Reports: `java-tests/target/cucumber-report.html` and `java-tests/target/surefire-reports/`
 - Defect log: `java-tests/DEFECTS.md`, covering the DE4 rounding, DE39 on declines, unmasked PAN (PCI), expiry, negative amounts, and refunds of declines.
 
+## SOAP: Card Servicing service
+
+`soap/` is a SOAP 1.1 service for ISO 8583 packet testing. It packs and unpacks messages, sends packed 0100 authorizations through the simulator and returns packed 0110 responses, and handles card inquiry and blocking through the risk service. Import the WSDL into SoapUI: **http://localhost:3003/soap/CardServicing?wsdl**. See `soap/README.md` for the SoapUI walkthrough and exercises.
+
 ## Coming next
 - **AWS migration:** treat this Postgres as on-prem and migrate it to LocalStack. Reconcile source against target.
-- **SOAP:** a SOAP card-servicing endpoint with ISO 8583 fields packed and unpacked, tested with SoapUI.
 
 ## Troubleshooting
 - **Producer logs "POS simulator not reachable":** the simulator isn't running on :3001, or Docker can't reach the host. Check `http://localhost:3001/api/health` in a browser.

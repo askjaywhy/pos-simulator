@@ -29,6 +29,7 @@ POS Lab is up
   Splunk dashboard  http://localhost:8000/en-US/app/pos_lab/pos_overview   (admin / PosLab#2026)
   Kafka UI          http://localhost:8080                                  (topic: pos.transactions)
   Risk console      http://localhost:3002                                  (fraud alerts, blocks, disputes)
+  SOAP (WSDL)       http://localhost:3003/soap/CardServicing?wsdl          (import into SoapUI)
   Postgres          localhost:5432  db/user/pass: poslab
 
 Next
