@@ -86,3 +86,15 @@ test('invalid transitions are rejected with 409 and the allowed actions', () => 
 test('representment without evidence is rejected with 422', () => {
   assert.equal(fsm.applyAction('CHARGEBACK_FILED', 'represent', '  ').status, 422);
 });
+
+test('approved pre-auth (AUTHORIZED) on a blocked card is critical, like an approved sale', () => {
+  const out = evaluate(tx({ status: 'AUTHORIZED' }), RULES, { velocityCount: 1, cardBlocked: true });
+  assert.deepEqual(ids(out), ['BLOCKED_CARD_ACTIVITY']);
+  assert.match(out[0].detail, /^AUTHORIZED \$25\.00/);
+});
+
+test('declined or reversed transaction on a blocked card is not BLOCKED_CARD_ACTIVITY', () => {
+  for (const status of ['DECLINED', 'REVERSED', 'TERMINATED']) {
+    assert.deepEqual(ids(evaluate(tx({ status, response_code: '05' }), RULES, { velocityCount: 1, cardBlocked: true })), [], status);
+  }
+});

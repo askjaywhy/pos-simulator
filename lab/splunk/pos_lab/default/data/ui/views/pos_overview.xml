@@ -25,7 +25,7 @@
       <title>Transactions</title>
       <single>
         <search>
-          <query>sourcetype="pos:transaction" card_brand="$brand$" | stats count</query>
+          <query>sourcetype="pos:transaction" card_brand="$brand$" | dedup transaction_id sortby -seq | stats count</query>
           <earliest>$t.earliest$</earliest><latest>$t.latest$</latest>
         </search>
       </single>
@@ -34,7 +34,7 @@
       <title>Approval rate</title>
       <single>
         <search>
-          <query>sourcetype="pos:transaction" card_brand="$brand$" | stats count(eval(status="APPROVED")) as approved count as total | eval rate=round(approved/total*100,1) | fields rate</query>
+          <query>sourcetype="pos:transaction" card_brand="$brand$" | dedup transaction_id sortby -seq | stats count(eval(response_code="00")) as approved count as total | eval rate=round(approved/total*100,1) | fields rate</query>
           <earliest>$t.earliest$</earliest><latest>$t.latest$</latest>
         </search>
         <option name="unit">%</option>
@@ -47,7 +47,7 @@
       <title>Approved volume ($)</title>
       <single>
         <search>
-          <query>sourcetype="pos:transaction" card_brand="$brand$" status="APPROVED" | stats sum(amount) as volume | eval volume=round(volume,2)</query>
+          <query>sourcetype="pos:transaction" card_brand="$brand$" | dedup transaction_id sortby -seq | search status IN ("APPROVED","CAPTURED") | eval settled=coalesce(captured_amount,amount)-coalesce(refunded_amount,0) | stats sum(settled) as volume | eval volume=round(volume,2)</query>
           <earliest>$t.earliest$</earliest><latest>$t.latest$</latest>
         </search>
         <option name="unit">$</option>
@@ -58,7 +58,7 @@
       <title>Lost-card attempts (DE39 = 41)</title>
       <single>
         <search>
-          <query>sourcetype="pos:transaction" card_brand="$brand$" response_code="41" | stats count</query>
+          <query>sourcetype="pos:transaction" card_brand="$brand$" | dedup transaction_id sortby -seq | search response_code="41" | stats count</query>
           <earliest>$t.earliest$</earliest><latest>$t.latest$</latest>
         </search>
         <option name="rangeColors">["0x53a051","0xdc4e41"]</option>
@@ -73,7 +73,7 @@
       <title>Transactions per minute by status</title>
       <chart>
         <search>
-          <query>sourcetype="pos:transaction" card_brand="$brand$" | timechart span=1m count by status</query>
+          <query>sourcetype="pos:transaction" card_brand="$brand$" | dedup transaction_id sortby -seq | timechart span=1m count by status</query>
           <earliest>$t.earliest$</earliest><latest>$t.latest$</latest>
         </search>
         <option name="charting.chart">column</option>
@@ -85,7 +85,7 @@
       <title>Declines by response code (DE39)</title>
       <chart>
         <search>
-          <query>sourcetype="pos:transaction" card_brand="$brand$" status="DECLINED" | eval code=response_code." ".response_text | stats count by code | sort - count</query>
+          <query>sourcetype="pos:transaction" card_brand="$brand$" | dedup transaction_id sortby -seq | search status="DECLINED" | eval code=response_code." ".response_text | stats count by code | sort - count</query>
           <earliest>$t.earliest$</earliest><latest>$t.latest$</latest>
         </search>
         <option name="charting.chart">bar</option>
@@ -98,7 +98,7 @@
       <title>Volume by card brand</title>
       <table>
         <search>
-          <query>sourcetype="pos:transaction" card_brand="$brand$" | stats count as txns count(eval(status="APPROVED")) as approved sum(amount) as amount avg(amount) as avg_ticket by card_brand | eval approval_pct=round(approved/txns*100,1), amount=round(amount,2), avg_ticket=round(avg_ticket,2) | fields card_brand txns approval_pct amount avg_ticket | sort - txns</query>
+          <query>sourcetype="pos:transaction" card_brand="$brand$" | dedup transaction_id sortby -seq | stats count as txns count(eval(response_code="00")) as approved sum(amount) as amount avg(amount) as avg_ticket by card_brand | eval approval_pct=round(approved/txns*100,1), amount=round(amount,2), avg_ticket=round(avg_ticket,2) | fields card_brand txns approval_pct amount avg_ticket | sort - txns</query>
           <earliest>$t.earliest$</earliest><latest>$t.latest$</latest>
         </search>
       </table>
@@ -107,7 +107,7 @@
       <title>Top merchants</title>
       <table>
         <search>
-          <query>sourcetype="pos:transaction" card_brand="$brand$" | stats count as txns count(eval(status="DECLINED")) as declines sum(amount) as amount by merchant_id | eval decline_pct=round(declines/txns*100,1), amount=round(amount,2) | sort - txns</query>
+          <query>sourcetype="pos:transaction" card_brand="$brand$" | dedup transaction_id sortby -seq | stats count as txns count(eval(status="DECLINED")) as declines sum(amount) as amount by merchant_id | eval decline_pct=round(declines/txns*100,1), amount=round(amount,2) | sort - txns</query>
           <earliest>$t.earliest$</earliest><latest>$t.latest$</latest>
         </search>
       </table>
@@ -119,7 +119,7 @@
       <title>Latest transactions</title>
       <table>
         <search>
-          <query>sourcetype="pos:transaction" card_brand="$brand$" | table _time transaction_id card_masked card_brand amount merchant_id status response_code response_text auth_code mti kafka_partition kafka_offset | head 25</query>
+          <query>sourcetype="pos:transaction" card_brand="$brand$" | dedup transaction_id sortby -seq | table _time transaction_id seq card_masked card_brand amount captured_amount refunded_amount merchant_id status response_code response_text auth_code mti kafka_partition kafka_offset | head 25</query>
           <earliest>$t.earliest$</earliest><latest>$t.latest$</latest>
         </search>
         <option name="count">10</option>

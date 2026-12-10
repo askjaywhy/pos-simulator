@@ -13,6 +13,29 @@ tx-producer ──► Kafka topic pos.transactions (3 partitions, key = masked c
                    └─► consumer group splunk-sink   ─► Splunk    sourcetype pos:transaction
 ```
 
+### Transaction lifecycle (event v2)
+The producer publishes a transaction when it first appears (`seq` 1, `event_type`
+`card.transaction`) and again whenever it changes (`seq` + 1, `card.transaction.updated`):
+status (`REVERSED`, `CAPTURED`, fault statuses), captured amount and tip (pre-auth capture),
+or refunded total. Every version uses the same Kafka key, so versions stay in order.
+
+| Target | What it keeps |
+|---|---|
+| Postgres `card_transactions` | One row per transaction at its latest version (the highest `seq` wins; a replayed older version is ignored). `amount` stays the original sale / authorized amount; `captured_amount`, `tip_amount`, `refunded_amount`, `seq`, `updated_at` show what changed |
+| Splunk `pos:transaction` | Every version (audit trail). Dashboards use `dedup transaction_id sortby -seq` so each transaction counts once |
+| Fraud engine | Scores a transaction once, on first sight; update events are skipped |
+| Dead letters | A message that can never load (bad JSON, Postgres data/constraint error) goes to topic `pos.transactions.dlq` with the reason instead of stalling its partition |
+
+- **Restart-safe:** the producer saves what it published to `/data/producer-state.json` (volume
+  `producer-state`), so restarting it republishes nothing. `Stop-Lab.ps1 -Wipe` deletes it too.
+- **Schema:** `tx-sinks` applies an idempotent migration on start (new columns; `response_code`
+  nullable for `TERMINATED` transactions), so existing `pg-data` volumes don't need a wipe.
+- **Limit:** the simulator's `/history` returns the latest 50 transactions, so a change to an older
+  transaction isn't seen.
+- **Chargebacks:** allowed on `APPROVED` and `CAPTURED`; capped at the captured (or sale) amount
+  minus refunds. Open tabs (`AUTHORIZED`), reversals and declines get 422.
+- Unit tests (no Docker): `cd services; npm test` and `cd risk; npm test`.
+
 ## Requirements
 - Docker Desktop running (WSL 2 backend), about 6 GB RAM free. Splunk uses the most memory.
 - POS simulator started with `START_POS_SIMULATOR.bat`.
@@ -36,7 +59,7 @@ If scripts are blocked: `powershell -ExecutionPolicy Bypass -File .\Start-Lab.ps
 ```powershell
 docker compose run --rm traffic                    # 100 mixed transactions at 2 TPS (approvals + 51/41 declines)
 docker compose run --rm -e COUNT=500 -e TPS=10 traffic
-docker compose run --rm verify                     # source-to-target check: simulator vs Postgres vs Splunk
+docker compose run --rm verify                     # source-to-target check (29): sale, refund, reversal, pre-auth capture
 docker compose logs -f tx-producer tx-sinks        # watch messages flow
 docker exec -it pos-postgres psql -U poslab -d poslab
 .\Stop-Lab.ps1            # stop (keeps data)

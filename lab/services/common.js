@@ -8,6 +8,11 @@ const RESPONSE_TEXT = {
   '51': 'Insufficient Funds',
   '54': 'Expired Card',
   '59': 'Suspected Fraud',
+  '30': 'Format Error',
+  '75': 'PIN Tries Exceeded',
+  '91': 'Issuer Inoperative',
+  '96': 'System Malfunction',
+  'Z3': 'Unable To Go Online',
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -26,23 +31,33 @@ function toIsoUtc(ts) {
 
 // Turn a simulator history row into the event published to Kafka.
 // Card data is masked (last 4) by the simulator; never add a full PAN here.
-function toEvent(row) {
+// event_version 2 (additive over v1): event_type is card.transaction on first publish and
+// card.transaction.updated on a later change; seq counts versions per transaction (1, 2, ...);
+// amount stays the original sale / authorized amount, and captured_amount / tip_amount /
+// refunded_amount carry what changed after authorization.
+function toEvent(row, { seq = 1, eventType = 'card.transaction', money = {} } = {}) {
   const iso = row.iso8583_message || {};
+  const n = (v) => (v === undefined || v === null || v === '' ? null : Number(v));
   return {
-    event_type: 'card.transaction',
-    event_version: 1,
+    event_type: eventType,
+    event_version: 2,
+    seq,
     transaction_id: row.id,
     txn_time: toIsoUtc(row.timestamp),
     card_masked: row.card_number_masked,
     card_brand: row.card_brand,
     amount: Number(row.amount),
+    captured_amount: n(money.captured_amount),
+    tip_amount: n(money.tip_amount),
+    refunded_amount: n(money.refunded_amount) || 0,
     currency: row.currency || 'USD',
     merchant_id: row.merchant_id,
     status: row.status,
     response_code: row.response_code,
-    response_text: RESPONSE_TEXT[row.response_code] || 'Unknown',
+    response_text: RESPONSE_TEXT[row.response_code] || (row.response_code ? 'Unknown' : 'No host response'),
     auth_code: row.auth_code || null,
     mti: iso.mti || null,
+    published_at: new Date().toISOString(),
   };
 }
 

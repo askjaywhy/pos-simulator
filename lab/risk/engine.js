@@ -4,6 +4,8 @@
 //
 // Idempotent: a transaction is scored once (fraud_scored_txns primary key), and alerts
 // are unique per (rule, transaction), so Kafka redeliveries can't double-alert.
+// Scoring happens on first sight only: card.transaction.updated events (reversal, capture,
+// refund; event v2 from tx-producer) are skipped without re-publishing anything.
 
 const { evaluate } = require('./rules');
 const { withTx, loadRules } = require('./db');
@@ -13,6 +15,7 @@ function log(msg, extra) {
 }
 
 async function scoreEvent(e) {
+  if (e.event_type === 'card.transaction.updated') return { skipped: true, published: [] };
   return withTx(async (c) => {
     const first = await c.query(
       `INSERT INTO fraud_scored_txns (transaction_id, card_masked, merchant_id, txn_time)

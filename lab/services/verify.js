@@ -1,17 +1,24 @@
 // verify: end-to-end data synchronization check.
 //
-//   1. Send one known transaction to the POS simulator (source of truth).
-//   2. Wait for it to land in Postgres (via Kafka) and compare field by field.
-//   3. Wait for it to be searchable in Splunk and compare again.
+//   A. Sale: send one known transaction to the POS simulator (source of truth), wait for it
+//      in Postgres (via Kafka) and Splunk, and compare field by field. Then refund part of it
+//      and check the change reaches both targets as a new version (seq 2).
+//   B. Reversal: reverse a second sale; both targets must show REVERSED, and the risk API
+//      must refuse a chargeback on it (lab test D2, now expected to pass).
+//   C. Pre-auth tab: authorize, capture with a tip; Postgres keeps the authorized amount and
+//      adds the captured total and tip.
 //
-// This is source-to-target validation: the same check you'd run on a real
-// payments pipeline or a data migration. Exit code 0 = all checks passed.
+// Each scenario waits until the first version is in Postgres before changing the
+// transaction, so versions are deterministic (seq 1, then seq 2).
+// This is source-to-target validation: the same check you'd run on a real payments
+// pipeline or a data migration. Exit code 0 = all checks passed.
 
 const https = require('https');
 const { Pool } = require('pg');
 const { sleep } = require('./common');
 
 const POS_API = process.env.POS_API || 'http://host.docker.internal:3001/api';
+const RISK_API = process.env.RISK_API || 'http://localhost:3002/api';
 const SPLUNK_API = process.env.SPLUNK_API || 'https://localhost:8089';
 const SPLUNK_USER = process.env.SPLUNK_USER || 'admin';
 const SPLUNK_PASSWORD = process.env.SPLUNK_PASSWORD || 'PosLab#2026';
@@ -19,6 +26,7 @@ const TIMEOUT_MS = Number(process.env.VERIFY_TIMEOUT_MS || 90000);
 
 const pool = new Pool();
 const results = [];
+const money = (v) => (v === null || v === undefined ? 'null' : Number(v).toFixed(2));
 
 function check(target, field, expected, actual) {
   const pass = String(expected) === String(actual);
@@ -64,48 +72,119 @@ function splunkSearch(spl) {
   });
 }
 
-async function main() {
-  console.log('verify v3 (Splunk check parses _raw)');
-  // 1. Source: create a transaction
-  const amount = (10 + Math.random() * 90).toFixed(2);
-  const res = await fetch(`${POS_API}/transactions/process`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ card_number: '4111111111111111', exp_date: '12/28', cvv: '123', amount: Number(amount), merchant_id: 'VERIFY-01', description: 'pipeline verify' }),
-  });
-  if (!res.ok) throw new Error(`simulator returned HTTP ${res.status} — is it running on :3001?`);
-  const created = await res.json();
-  const src = await (await fetch(`${POS_API}/transactions/${created.transaction_id}`)).json();
-  console.log(`\nSource transaction ${src.id}  ${src.card_number_masked}  $${src.amount}  ${src.status} ${src.response_code}\n`);
+// All Splunk versions of a transaction, parsed from _raw (doesn't depend on search-time
+// field extraction, which the REST API omits). Returns them sorted by seq, newest last.
+async function splunkVersions(id) {
+  const rows = await splunkSearch(`search sourcetype="pos:transaction" "${id}" | fields _raw`);
+  return rows.filter((r) => r._raw).map((r) => JSON.parse(r._raw)).sort((a, b) => (a.seq || 1) - (b.seq || 1));
+}
 
-  // 2. Target 1: Postgres (through Kafka)
-  const pg = await waitFor('Postgres', async () => (await pool.query('SELECT * FROM card_transactions WHERE id = $1', [src.id])).rows[0]);
-  console.log(`Postgres: arrived in ${(pg.ms / 1000).toFixed(1)}s (Kafka partition ${pg.value.kafka_partition}, offset ${pg.value.kafka_offset})`);
+async function sim(method, path, body) {
+  const res = await fetch(`${POS_API}${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`simulator ${method} ${path} returned HTTP ${res.status}: is it running on :3001?`);
+  return res.json();
+}
+
+const sale = (amount, extra = {}) => sim('POST', '/transactions/process', {
+  card_number: '4111111111111111', exp_date: '12/28', cvv: '123', amount: Number(amount),
+  merchant_id: 'VERIFY-01', description: 'pipeline verify', ...extra,
+});
+
+const pgRow = async (id) => (await pool.query('SELECT * FROM card_transactions WHERE id = $1', [id])).rows[0];
+const pgWhen = (id, label, pred) => waitFor(`Postgres ${label}`, async () => { const r = await pgRow(id); return r && pred(r) ? r : null; });
+const splunkWhen = (id, label, pred) => waitFor(`Splunk ${label}`, async () => {
+  const v = await splunkVersions(id);
+  const latest = v[v.length - 1];
+  return latest && pred(latest, v) ? { latest, versions: v } : null;
+});
+
+async function scenarioSale() {
+  const amount = (10 + Math.random() * 90).toFixed(2);
+  const created = await sale(amount);
+  const src = await sim('GET', `/transactions/${created.transaction_id}`);
+  console.log(`\nA. Sale ${src.id}  ${src.card_number_masked}  $${src.amount}  ${src.status} ${src.response_code}`);
+
+  const pg = await pgWhen(src.id, 'sale', () => true);
+  console.log(`   Postgres: arrived in ${(pg.ms / 1000).toFixed(1)}s (Kafka partition ${pg.value.kafka_partition}, offset ${pg.value.kafka_offset})`);
   check('postgres', 'card_masked', src.card_number_masked, pg.value.card_masked);
   check('postgres', 'card_brand', src.card_brand, pg.value.card_brand);
-  check('postgres', 'amount', Number(src.amount).toFixed(2), Number(pg.value.amount).toFixed(2));
+  check('postgres', 'amount', money(src.amount), money(pg.value.amount));
   check('postgres', 'status', src.status, pg.value.status);
   check('postgres', 'response_code', src.response_code, pg.value.response_code);
   check('postgres', 'auth_code', src.auth_code, pg.value.auth_code);
   check('postgres', 'merchant_id', src.merchant_id, pg.value.merchant_id);
   check('postgres', 'mti', src.iso8583_message.mti, pg.value.mti);
+  check('postgres', 'seq', 1, pg.value.seq);
 
-  // 3. Target 2: Splunk
-  const sp = await waitFor('Splunk', async () => {
-    // Fetch the raw event and parse its JSON here, so the check doesn't depend on
-    // Splunk's search-time field extraction (the REST API omits those fields).
-    const rows = await splunkSearch(
-      `search sourcetype="pos:transaction" "${src.id}" | head 1 | fields _raw`
-    );
-    if (!rows[0] || !rows[0]._raw) return null;
-    return JSON.parse(rows[0]._raw);
-  });
-  console.log(`Splunk:   searchable in ${(sp.ms / 1000).toFixed(1)}s\n`);
-  check('splunk', 'card_masked', src.card_number_masked, sp.value.card_masked);
-  check('splunk', 'amount', Number(src.amount).toFixed(2), Number(sp.value.amount).toFixed(2));
-  check('splunk', 'status', src.status, sp.value.status);
-  check('splunk', 'response_code', src.response_code, sp.value.response_code);
+  const sp = await splunkWhen(src.id, 'sale', () => true);
+  console.log(`   Splunk:   searchable in ${(sp.ms / 1000).toFixed(1)}s`);
+  check('splunk', 'card_masked', src.card_number_masked, sp.value.latest.card_masked);
+  check('splunk', 'amount', money(src.amount), money(sp.value.latest.amount));
+  check('splunk', 'status', src.status, sp.value.latest.status);
+  check('splunk', 'response_code', src.response_code, sp.value.latest.response_code);
 
+  // Partial refund: status stays APPROVED, refunded_amount changes -> version 2
+  await sim('POST', `/transactions/${src.id}/refund`, { amount: 5 });
+  const pr = await pgWhen(src.id, 'refund', (r) => Number(r.refunded_amount) > 0);
+  console.log(`   Refund $5.00: Postgres updated in ${(pr.ms / 1000).toFixed(1)}s`);
+  check('postgres', 'refund: refunded_amount', '5.00', money(pr.value.refunded_amount));
+  check('postgres', 'refund: status (unchanged)', 'APPROVED', pr.value.status);
+  check('postgres', 'refund: seq', 2, pr.value.seq);
+  const sr = await splunkWhen(src.id, 'refund', (l) => Number(l.refunded_amount) > 0);
+  check('splunk', 'refund: refunded_amount (latest)', '5.00', money(sr.value.latest.refunded_amount));
+  check('splunk', 'refund: versions kept', 2, sr.value.versions.length);
+}
+
+async function scenarioReversal() {
+  const created = await sale((10 + Math.random() * 40).toFixed(2));
+  const id = created.transaction_id;
+  console.log(`\nB. Reversal of ${id}`);
+  await pgWhen(id, 'sale before reversal', () => true);
+  await sim('POST', `/transactions/${id}/reversal`);
+  const pg = await pgWhen(id, 'reversal', (r) => r.status === 'REVERSED');
+  console.log(`   Postgres: REVERSED in ${(pg.ms / 1000).toFixed(1)}s`);
+  check('postgres', 'reversal: status', 'REVERSED', pg.value.status);
+  check('postgres', 'reversal: seq', 2, pg.value.seq);
+  const sp = await splunkWhen(id, 'reversal', (l) => l.status === 'REVERSED');
+  check('splunk', 'reversal: status (latest)', 'REVERSED', sp.value.latest.status);
+
+  const res = await fetch(`${RISK_API}/disputes`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ transaction_id: id, reason_code: '13.1', note: 'verify: must be refused' }),
+  }).catch((err) => ({ status: `unreachable (${err.message})` }));
+  check('risk-api', 'reversal: chargeback refused (D2)', 422, res.status);
+}
+
+async function scenarioPreauth() {
+  const tab = await sale('40.00', { capture_mode: 'preauth' });
+  const id = tab.transaction_id;
+  console.log(`\nC. Pre-auth tab ${id}  $40.00  ${tab.status}`);
+  await pgWhen(id, 'tab before capture', () => true);
+  await sim('POST', `/transactions/${id}/capture`, { tip_amount: 6 });
+  const pg = await pgWhen(id, 'capture', (r) => r.status === 'CAPTURED');
+  console.log(`   Postgres: CAPTURED in ${(pg.ms / 1000).toFixed(1)}s`);
+  check('postgres', 'tab: status', 'CAPTURED', pg.value.status);
+  check('postgres', 'tab: amount (authorized, unchanged)', '40.00', money(pg.value.amount));
+  check('postgres', 'tab: captured_amount', '46.00', money(pg.value.captured_amount));
+  check('postgres', 'tab: tip_amount', '6.00', money(pg.value.tip_amount));
+  check('postgres', 'tab: seq', 2, pg.value.seq);
+  const sp = await splunkWhen(id, 'capture', (l) => l.status === 'CAPTURED');
+  check('splunk', 'tab: status (latest)', 'CAPTURED', sp.value.latest.status);
+  check('splunk', 'tab: captured_amount (latest)', '46.00', money(sp.value.latest.captured_amount));
+}
+
+async function main() {
+  console.log('verify v4 (sale, refund, reversal, pre-auth capture; Splunk parses _raw, latest by seq)');
+  await scenarioSale();
+  await scenarioReversal();
+  await scenarioPreauth();
+
+  console.log('');
   console.table(results);
   const failed = results.filter((r) => r.result === 'FAIL').length;
   console.log(failed === 0 ? `\nALL ${results.length} CHECKS PASSED` : `\n${failed} of ${results.length} CHECKS FAILED`);

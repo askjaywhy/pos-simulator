@@ -41,12 +41,13 @@ function evaluate(event, rules, ctx) {
     });
   }
 
+  // An approved authorization on a blocked card: a sale (APPROVED) or a pre-auth tab (AUTHORIZED).
   const b = rules.BLOCKED_CARD_ACTIVITY;
-  if (b && ctx.cardBlocked && event.status === 'APPROVED') {
+  if (b && ctx.cardBlocked && (event.status === 'APPROVED' || event.status === 'AUTHORIZED')) {
     out.push({
       rule_id: 'BLOCKED_CARD_ACTIVITY',
       severity: b.severity,
-      detail: `APPROVED $${amt.toFixed(2)} on ${event.card_masked} while an active fraud block exists; authorization did not honor the block`,
+      detail: `${event.status} $${amt.toFixed(2)} on ${event.card_masked} while an active fraud block exists; authorization did not honor the block`,
       dedupSeconds: 0,
     });
   }

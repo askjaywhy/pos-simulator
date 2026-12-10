@@ -22,7 +22,7 @@ SELECT t.id, t.card_masked, t.amount, t.txn_time, b.block_id, b.reason
 FROM card_transactions t
 JOIN card_blocks b ON b.card_masked = t.card_masked
  AND t.txn_time >= b.created_at AND (b.released_at IS NULL OR t.txn_time < b.released_at)
-WHERE t.status = 'APPROVED'
+WHERE t.status IN ('APPROVED', 'AUTHORIZED', 'CAPTURED')   -- sale, open tab, captured tab
 ORDER BY t.txn_time DESC;
 -- each row should have a BLOCKED_CARD_ACTIVITY alert (query 4)
 
@@ -32,7 +32,7 @@ FROM card_transactions t
 JOIN card_blocks b ON b.card_masked = t.card_masked
  AND t.txn_time >= b.created_at AND (b.released_at IS NULL OR t.txn_time < b.released_at)
 LEFT JOIN fraud_alerts a ON a.transaction_id = t.id AND a.rule_id = 'BLOCKED_CARD_ACTIVITY'
-WHERE t.status = 'APPROVED' AND a.alert_id IS NULL;
+WHERE t.status IN ('APPROVED', 'AUTHORIZED', 'CAPTURED') AND a.alert_id IS NULL;
 
 -- 5. Dispute pipeline by state with money at risk
 SELECT state, COUNT(*) AS disputes, SUM(dispute_amount) AS amount,
@@ -54,10 +54,12 @@ JOIN LATERAL (SELECT to_state FROM dispute_events p WHERE p.dispute_id = e.dispu
 WHERE e.from_state IS DISTINCT FROM prev.to_state;
 -- expected: 0 rows
 
--- 8. Dispute amount never exceeds the original transaction (source-to-target check)
-SELECT d.dispute_id, d.dispute_amount, t.amount
+-- 8. Dispute amount never exceeds the settled transaction (source-to-target check).
+--    Settled = captured total for a pre-auth tab (tip included), else the sale amount.
+SELECT d.dispute_id, d.dispute_amount, COALESCE(t.captured_amount, t.amount) AS settled_amount
 FROM disputes d JOIN card_transactions t ON t.id = d.transaction_id
-WHERE d.dispute_amount > t.amount OR d.txn_amount <> t.amount;
+WHERE d.dispute_amount > COALESCE(t.captured_amount, t.amount)
+   OR d.txn_amount <> COALESCE(t.captured_amount, t.amount);
 -- expected: 0 rows
 
 -- 9. Chargeback ratio by merchant (networks monitor this; ~1% is a common warning level)
@@ -66,6 +68,6 @@ SELECT t.merchant_id,
        COUNT(DISTINCT d.dispute_id) AS chargebacks,
        ROUND(100.0 * COUNT(DISTINCT d.dispute_id) / NULLIF(COUNT(DISTINCT t.id), 0), 2) AS chargeback_pct
 FROM card_transactions t LEFT JOIN disputes d ON d.transaction_id = t.id
-WHERE t.status = 'APPROVED'
+WHERE t.status IN ('APPROVED', 'CAPTURED')
 GROUP BY t.merchant_id HAVING COUNT(DISTINCT d.dispute_id) > 0
 ORDER BY chargeback_pct DESC;

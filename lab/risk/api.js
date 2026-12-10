@@ -88,7 +88,10 @@ function buildApi(publish) {
       let dispute = null;
       let disputeNote = null;
       if (decision === 'CONFIRMED_FRAUD') {
-        if (alert.txn_status !== 'APPROVED') {
+        // txn_status is the status when the alert was raised. An approved sale or pre-auth goes to
+        // fileDispute, which checks the transaction's CURRENT status (a tab may since be CAPTURED,
+        // a sale REVERSED).
+        if (alert.txn_status !== 'APPROVED' && alert.txn_status !== 'AUTHORIZED') {
           disputeNote = 'no chargeback: transaction was not approved, so no funds moved';
         } else {
           const filed = await fileDispute(c, {
@@ -222,8 +225,13 @@ function buildApi(publish) {
     const t = await c.query('SELECT * FROM card_transactions WHERE id = $1', [transaction_id]);
     if (!t.rowCount) return { status: 404, body: { error: 'transaction not found in card_transactions (has the pipeline loaded it yet?)' } };
     const txn = t.rows[0];
-    if (txn.status !== 'APPROVED') {
-      return { status: 422, body: { error: `only APPROVED transactions can be charged back (this one is ${txn.status} ${txn.response_code})` } };
+    // A sale (APPROVED) or a captured pre-auth (CAPTURED) can be charged back. An open tab
+    // (AUTHORIZED) hasn't settled; REVERSED and declines moved no funds.
+    if (txn.status === 'AUTHORIZED') {
+      return { status: 422, body: { error: 'transaction not captured yet (open pre-auth tab); nothing to charge back' } };
+    }
+    if (txn.status !== 'APPROVED' && txn.status !== 'CAPTURED') {
+      return { status: 422, body: { error: `only APPROVED or CAPTURED transactions can be charged back (this one is ${txn.status} ${txn.response_code ?? 'no response code'})` } };
     }
     const ageDays = (Date.now() - new Date(txn.txn_time).getTime()) / 86400000;
     if (ageDays > DISPUTE_WINDOW_DAYS) {
@@ -241,10 +249,17 @@ function buildApi(publish) {
       return { status: 422, body: { error: `reason code '${code}' is not valid for ${network}` } };
     }
 
-    const txnAmount = Number(txn.amount);
-    const disputeAmount = amount === undefined || amount === null || amount === '' ? txnAmount : Number(amount);
-    if (!(disputeAmount > 0) || disputeAmount > txnAmount) {
-      return { status: 422, body: { error: `dispute amount must be greater than 0 and no more than the transaction amount ($${txnAmount.toFixed(2)})` } };
+    // Settled amount = captured total (pre-auth, tip included) or the sale amount; the
+    // disputable amount is what's left after refunds.
+    const txnAmount = Number(txn.captured_amount ?? txn.amount);
+    const refunded = Number(txn.refunded_amount || 0);
+    const disputable = Math.round((txnAmount - refunded) * 100) / 100;
+    if (!(disputable > 0)) {
+      return { status: 422, body: { error: `nothing left to charge back: $${txnAmount.toFixed(2)} settled, $${refunded.toFixed(2)} already refunded` } };
+    }
+    const disputeAmount = amount === undefined || amount === null || amount === '' ? disputable : Number(amount);
+    if (!(disputeAmount > 0) || disputeAmount > disputable) {
+      return { status: 422, body: { error: `dispute amount must be greater than 0 and no more than the disputable amount ($${disputable.toFixed(2)}: settled $${txnAmount.toFixed(2)} minus refunds $${refunded.toFixed(2)})` } };
     }
 
     const open = await c.query('SELECT dispute_id, state FROM disputes WHERE transaction_id = $1 AND closed_at IS NULL', [transaction_id]);

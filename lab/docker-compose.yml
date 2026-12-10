@@ -116,6 +116,9 @@ services:
       KAFKA_BROKERS: kafka:9092
       TOPIC: pos.transactions
       POLL_MS: 2000
+      STATE_FILE: /data/producer-state.json   # published ids + versions; survives restarts (no replay)
+    volumes:
+      - producer-state:/data
     depends_on:
       kafka:
         condition: service_healthy
@@ -251,8 +254,10 @@ services:
       PGDATABASE: poslab
       SPLUNK_API: https://splunk:8089
       SPLUNK_PASSWORD: ${SPLUNK_PASSWORD:-PosLab#2026}
+      RISK_API: http://risk-service:3002/api   # verify checks a reversed sale can't be charged back
 
 volumes:
   m2-cache:
   pg-data:
+  producer-state:
   splunk-var:
