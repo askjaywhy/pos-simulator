@@ -122,7 +122,7 @@ pos-simulator/
 ### Backend (Node.js + Express)
 - **server.js** - RESTful API with 14 endpoints
 - **emv-iso8583.js** - Core payment processing module
-  - `EMVTags` class - 27-tag dictionary with TLV encode/decode
+  - `EMVTags` class - 28-tag dictionary with TLV encode/decode
   - `ISO8583Message` class - Builds ISO 8583 messages with hex output
   - `EMVTransaction` class - Complete transaction processing
 - **SQLite** - In-memory transaction database
@@ -155,13 +155,13 @@ pos-simulator/
 ### EMV Reference
 ```bash
 GET /api/emv-tags
-# Response: { tags: {...}, total: 24 }
+# Response: { tags: {...}, total: 28 }
 ```
 
 ### ISO 8583 Reference
 ```bash
 GET /api/iso8583-fields
-# Response: { fields: {...}, total: 24 }
+# Response: { fields: {...}, total: 26 }
 ```
 
 ### Process Transaction
@@ -339,7 +339,7 @@ GET /api/transactions/{id}/iso8583
 ### Full Endpoint List
 ```bash
 # Reference Data
-GET  /api/emv-tags                          # 24 EMV tags
+GET  /api/emv-tags                          # 28 EMV tags
 GET  /api/iso8583-fields                    # 26 ISO 8583 fields
 GET  /api/test-cards                        # Test card definitions
 
@@ -425,7 +425,7 @@ npx playwright show-report
 | 9F27 | Cryptogram Information Data | Cryptography | 1 byte |
 | ... | ... | ... | ... |
 
-**24 tags in the dictionary; 13 are emitted in DE55, plus 8A once the decision is set. Values are simulated: the cryptogram and unpredictable number are fixed samples.**
+**28 tags in the dictionary; 18 are emitted in DE55 (plus 9F39 / 9F66 with `entry_mode`), plus 8A once the decision is set. Values are simulated: the cryptogram and unpredictable number are fixed samples.**
 
 ## 📊 ISO 8583 Fields Reference
 
@@ -438,7 +438,7 @@ npx playwright show-report
 | 39 | Response Code | numeric | 2 | Response |
 | ... | ... | ... | ... | ... |
 
-**24 fields in the reference dictionary. The 0100 message sets DE2 (truncated), 3, 4, 11, 12, 13, 39, 41, 42, 49 and 55 (bitmap `7038000002C08200`). Defects are tracked in the [defect log](lab/java-tests/DEFECTS.md).**
+**26 fields in the reference dictionary. The 0100 message sets DE2 (truncated), 3, 4, 11, 12, 13, 39, 41, 42, 49 and 55 (bitmap `7038000002C08200`). Defects are tracked in the [defect log](lab/java-tests/DEFECTS.md).**
 
 ## 🔐 Compliance & Security
 
