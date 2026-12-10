@@ -28,6 +28,13 @@ page-object UI test layer for this simulator. These rules bind all of them.
   server state:** any test that changes it must restore it (`DELETE /api/terminal/config` in
   `afterEach`). Defaults must stay equal to TID `TERM0001`, MID `MERCHANT01`, country `0840`,
   the 4 AIDs, CAPK `09`, floor 0, or the trace/DE55 assertions break.
+- **Restaurant pre-auth + tip:** opt-in `capture_mode: "preauth"` on `/process` → status `AUTHORIZED`;
+  `POST /api/transactions/:id/capture {tip_amount, amount}` → 0220/0230 (DE54 tip), `CAPTURED`.
+  Tolerance `TIP_TOLERANCE_PCT` (env, default 20; `preauth-capture.spec.js` (24) assumes 20).
+  Refund allowed on `CAPTURED` (cap = captured total); reversal of `AUTHORIZED` voids the tab.
+  The message `Only APPROVED transactions can be refunded` is pinned by `refunds.spec.js` and
+  `SimulatorApiTest`: keep it for every status other than AUTHORIZED/CAPTURED. The default sale
+  response must not gain keys (`apdu-trace.spec.js` `DEFAULT_KEYS`).
 
 ## Test cards (from `backend/server.js` TEST_CARDS and the UI dropdown)
 | Card (mask in output) | Brand | Expected |

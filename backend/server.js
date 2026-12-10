@@ -5,7 +5,7 @@ const cors = require('cors');
 const bodyParser = require('body-parser');
 const {
   EMVTags, ISO8583Message, EMVTransaction, isCardExpired, simNow,
-  currencyNumeric, CURRENCIES, buildFollowUpMessage
+  currencyNumeric, CURRENCIES, buildFollowUpMessage, additionalAmount, buildCompletionResponse
 } = require('./emv-iso8583');
 const { FAULTS, listFaults, buildTrace, TTQ, TERMINAL_ERRORS } = require('./apdu-trace');
 const decoder = require('./emv-decoder');
@@ -19,6 +19,17 @@ const ENTRY_MODES = {
   swipe: { de22: '901', tag9F39: null },
   fallback: { de22: '801', tag9F39: null }
 };
+
+// Opt-in capture modes on /process. sale (default) = today's behavior. preauth = restaurant tab:
+// the approval is stored as AUTHORIZED and settled later by POST /:id/capture (0220, with tip).
+const CAPTURE_MODES = ['sale', 'preauth'];
+
+// Tip tolerance: a capture (base + tip) may exceed the authorized amount by at most this percent.
+// Env var, not a terminal-profile key (terminal-config.spec asserts the exact default profile).
+const TIP_TOLERANCE_PCT = (() => {
+  const v = Number(process.env.TIP_TOLERANCE_PCT);
+  return Number.isInteger(v) && v >= 0 && v <= 100 ? v : 20;
+})();
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -81,6 +92,23 @@ function initializeDatabase() {
           amount_minor INTEGER NOT NULL,
           timestamp TEXT,
           iso8583_message TEXT
+        )
+      `, (err) => {
+        if (err) reject(err);
+      });
+
+      // Captures (pre-auth completions): one per AUTHORIZED transaction. The 0220 carries the final
+      // amount (base + tip, DE4) and the tip (DE54); the transaction becomes CAPTURED.
+      db.run(`
+        CREATE TABLE IF NOT EXISTS captures (
+          id TEXT PRIMARY KEY,
+          transaction_id TEXT NOT NULL UNIQUE,
+          base_minor INTEGER NOT NULL,
+          tip_minor INTEGER NOT NULL,
+          total_minor INTEGER NOT NULL,
+          timestamp TEXT,
+          iso8583_message TEXT,
+          iso8583_response TEXT
         )
       `, (err) => {
         if (err) reject(err);
@@ -235,7 +263,7 @@ app.get('/api/field55/inspect', (req, res) => {
 // Process transaction
 app.post('/api/transactions/process', (req, res) => {
   const cfg = terminalConfig.get();
-  const { card_number, exp_date, cvv, amount, currency = 'USD', merchant_id: merchantIdIn, description = 'Payment', fault, entry_mode } = req.body;
+  const { card_number, exp_date, cvv, amount, currency = 'USD', merchant_id: merchantIdIn, description = 'Payment', fault, entry_mode, capture_mode } = req.body;
   // Default merchant comes from the terminal profile (MERCHANT01 unless changed)
   const merchant_id = merchantIdIn === undefined ? cfg.merchant_id : merchantIdIn;
 
@@ -282,6 +310,13 @@ app.post('/api/transactions/process', (req, res) => {
   if (entryMode && !ENTRY_MODES[entryMode]) {
     return res.status(400).json({ error: `Unsupported entry_mode (supported: ${Object.keys(ENTRY_MODES).join(', ')})` });
   }
+
+  // Opt-in capture mode. Absent/empty/sale = today's behavior.
+  const captureModeIn = capture_mode === undefined || capture_mode === null || capture_mode === '' ? 'sale' : String(capture_mode).trim().toLowerCase();
+  if (!CAPTURE_MODES.includes(captureModeIn)) {
+    return res.status(400).json({ error: `Unsupported capture_mode (supported: ${CAPTURE_MODES.join(', ')})` });
+  }
+  const preauth = captureModeIn === 'preauth';
 
   const cleanCardNumber = card_number.replace(/\s/g, '');
   const cardBrand = getCardBrand(cleanCardNumber);
@@ -367,6 +402,9 @@ app.post('/api/transactions/process', (req, res) => {
         if (responseCode !== '00') authCode = null;
       }
 
+      // Pre-auth: the same 0100/0110 as a sale; an approval opens a tab (AUTHORIZED) to capture later.
+      if (preauth && status === 'APPROVED') status = 'AUTHORIZED';
+
       // Opt-in entry mode: DE22, 9F39 (chip/contactless), 9F66 TTQ (contactless)
       if (entryMode) {
         const em = ENTRY_MODES[entryMode];
@@ -445,7 +483,7 @@ app.post('/api/transactions/process', (req, res) => {
               }
 
               const body = {
-                success: status === 'APPROVED',
+                success: status === 'APPROVED' || status === 'AUTHORIZED',
                 transaction_id: transactionId,
                 status: status,
                 response_code: responseCode,
@@ -464,12 +502,17 @@ app.post('/api/transactions/process', (req, res) => {
                 iso8583_response: msgOut(isoResponse)
               };
 
-              // Default path: the response is exactly as before. Requests with a fault or entry_mode,
-              // and terminal-ended transactions, get extra keys.
+              // Default path: the response is exactly as before. Requests with a fault, entry_mode or
+              // capture_mode preauth, and terminal-ended transactions, get extra keys.
               const sdkError = trace.outcome.sdk_error || null;
-              if (!faultName && !entryMode && !sdkError) return res.json(body);
+              if (!faultName && !entryMode && !sdkError && !preauth) return res.json(body);
 
               if (entryMode) body.entry_mode = entryMode;
+              if (preauth) {
+                body.capture_mode = 'preauth';
+                body.tip_tolerance_percent = TIP_TOLERANCE_PCT;
+                if (status === 'AUTHORIZED') body.capture = `/api/transactions/${transactionId}/capture`;
+              }
               if (sdkError) body.sdk_error = sdkError;
               if (faultName) {
                 body.fault = {
@@ -626,15 +669,20 @@ app.post('/api/transactions/:id/refund', (req, res) => {
     db.get('SELECT * FROM transactions WHERE id = ?', [req.params.id], (err, row) => {
       if (err) return reply(500, { error: 'Database error' });
       if (!row) return reply(404, { error: 'Transaction not found' });
-      if (row.status !== 'APPROVED') {
+      if (row.status === 'AUTHORIZED') {
+        return reply(422, { error: 'Capture or void the authorization before refunding', status: row.status });
+      }
+      // The exact message below is pinned by refunds.spec.js and SimulatorApiTest: keep it.
+      if (row.status !== 'APPROVED' && row.status !== 'CAPTURED') {
         return reply(422, { error: 'Only APPROVED transactions can be refunded', status: row.status });
       }
 
+      refundableMinor(row, (errC, originalMinor) => {
+        if (errC) return reply(500, { error: 'Database error' });
       db.get('SELECT COALESCE(SUM(amount_minor), 0) AS refunded FROM refunds WHERE transaction_id = ?',
         [row.id], (err2, sum) => {
           if (err2) return reply(500, { error: 'Database error' });
 
-          const originalMinor = Math.round(Number(row.amount) * 100);
           const remainingMinor = originalMinor - sum.refunded;
           const body = req.body || {};
           const hasAmount = body.amount !== undefined && body.amount !== null && body.amount !== '';
@@ -672,15 +720,27 @@ app.post('/api/transactions/:id/refund', (req, res) => {
               });
             });
         });
+      });
     });
   });
 });
 
+// Refundable base for a transaction: the captured total (tip included) once CAPTURED, else the sale amount.
+function refundableMinor(row, cb) {
+  if (row.status !== 'CAPTURED') return cb(null, Math.round(Number(row.amount) * 100));
+  db.get('SELECT total_minor FROM captures WHERE transaction_id = ?', [row.id], (err, c) => {
+    if (err) return cb(err);
+    cb(null, c ? c.total_minor : Math.round(Number(row.amount) * 100));
+  });
+}
+
 // List a transaction's refunds (DEF-007)
 app.get('/api/transactions/:id/refunds', (req, res) => {
-  db.get('SELECT id, amount FROM transactions WHERE id = ?', [req.params.id], (err, row) => {
+  db.get('SELECT id, amount, status FROM transactions WHERE id = ?', [req.params.id], (err, row) => {
     if (err) return res.status(500).json({ error: 'Database error' });
     if (!row) return res.status(404).json({ error: 'Transaction not found' });
+    refundableMinor(row, (errC, baseMinor) => {
+    if (errC) return res.status(500).json({ error: 'Database error' });
     db.all('SELECT id, amount, amount_minor, timestamp, iso8583_message FROM refunds WHERE transaction_id = ? ORDER BY timestamp',
       [row.id], (err2, refunds) => {
         if (err2) return res.status(500).json({ error: 'Database error' });
@@ -691,9 +751,10 @@ app.get('/api/transactions/:id/refunds', (req, res) => {
             refund_id: id, amount, timestamp, iso8583: iso8583_message ? JSON.parse(iso8583_message) : null
           })),
           total_refunded: refundedMinor / 100,
-          remaining_amount: (Math.round(Number(row.amount) * 100) - refundedMinor) / 100
+          remaining_amount: (baseMinor - refundedMinor) / 100
         });
       });
+    });
   });
 });
 
@@ -705,7 +766,11 @@ app.post('/api/transactions/:id/reversal', (req, res) => {
     db.get('SELECT * FROM transactions WHERE id = ?', [req.params.id], (err, row) => {
       if (err) return reply(500, { error: 'Database error' });
       if (!row) return reply(404, { error: 'Transaction not found' });
-      if (row.status !== 'APPROVED') {
+      if (row.status === 'CAPTURED') {
+        return reply(422, { error: 'Captured transactions must be refunded', status: row.status });
+      }
+      // AUTHORIZED = void an open tab (0400 at the authorized amount). Other statuses keep the old message.
+      if (row.status !== 'APPROVED' && row.status !== 'AUTHORIZED') {
         return reply(422, { error: 'Only APPROVED transactions can be reversed', status: row.status });
       }
 
@@ -740,6 +805,118 @@ app.post('/api/transactions/:id/reversal', (req, res) => {
               });
             });
           });
+      });
+    });
+  });
+});
+
+// Pre-auth completion (restaurant tab): capture an AUTHORIZED transaction with an optional tip.
+// Body (optional): { "amount": 42.50, "tip_amount": 8.00 }. amount = final check before tip
+// (default: the authorized amount); tip_amount default 0. base + tip may exceed the authorized
+// amount by at most TIP_TOLERANCE_PCT. Builds a 0220 (DE4 = base + tip, DE38 = original auth
+// code, DE54 = tip) and its 0230; the transaction becomes CAPTURED. Shares the refund lock.
+function parseTipMinor(tip) {
+  if (tip === undefined || tip === null || tip === '') return 0;
+  if (Number(tip) === 0 && /^\s*0+(\.0{1,2})?\s*$/.test(String(tip))) return 0;
+  return parseAmountMinor(tip);
+}
+
+app.post('/api/transactions/:id/capture', (req, res) => {
+  withRefundLock((release) => {
+    const reply = (code, body) => { release(); res.status(code).json(body); };
+
+    db.get('SELECT * FROM transactions WHERE id = ?', [req.params.id], (err, row) => {
+      if (err) return reply(500, { error: 'Database error' });
+      if (!row) return reply(404, { error: 'Transaction not found' });
+      if (row.status === 'CAPTURED') return reply(409, { error: 'Transaction already captured', status: row.status });
+      if (row.status !== 'AUTHORIZED') {
+        return reply(422, { error: 'Only AUTHORIZED (pre-auth) transactions can be captured', status: row.status });
+      }
+
+      const body = req.body || {};
+      const authorizedMinor = Math.round(Number(row.amount) * 100);
+      const hasAmount = body.amount !== undefined && body.amount !== null && body.amount !== '';
+      const baseMinor = hasAmount ? parseAmountMinor(body.amount) : authorizedMinor;
+      if (baseMinor === null) {
+        return reply(400, { error: 'Invalid amount: must be a positive number with at most 2 decimal places' });
+      }
+      const tipMinor = parseTipMinor(body.tip_amount);
+      if (tipMinor === null) {
+        return reply(400, { error: 'Invalid tip_amount: must be zero or a positive number with at most 2 decimal places' });
+      }
+      const totalMinor = baseMinor + tipMinor;
+      const maxMinor = Math.floor(authorizedMinor * (100 + TIP_TOLERANCE_PCT) / 100);
+      if (totalMinor > maxMinor) {
+        return reply(422, {
+          error: `Capture exceeds authorized amount plus ${TIP_TOLERANCE_PCT}% tolerance`,
+          authorized_amount: authorizedMinor / 100,
+          max_capture_amount: maxMinor / 100,
+          requested_amount: totalMinor / 100,
+          status: row.status
+        });
+      }
+
+      const iso0100 = JSON.parse(row.iso8583_message);
+      const iso0110 = row.iso8583_response ? JSON.parse(row.iso8583_response) : null;
+      const de38 = iso0110 && iso0110.fields['38'] ? iso0110.fields['38'].value : (row.auth_code ? String(row.auth_code).slice(-6) : null);
+      const de49 = iso0100.fields['49'] ? iso0100.fields['49'].value : currencyNumeric(row.currency);
+      const iso = buildFollowUpMessage({
+        mti: '0220',
+        processingCode: '000000',
+        amountMinor: totalMinor,
+        originalTransactionId: row.id,
+        originalFields: iso0100.fields,
+        extraFields: {
+          '38': de38,
+          '39': '00',
+          '54': tipMinor > 0 ? additionalAmount({ amountMinor: tipMinor, currencyNumeric: de49 }) : null
+        }
+      });
+      const isoResponse = buildCompletionResponse(iso, '00');
+      const captureId = uuidv4();
+      const timestamp = new Date().toISOString();
+
+      db.run('INSERT INTO captures (id, transaction_id, base_minor, tip_minor, total_minor, timestamp, iso8583_message, iso8583_response) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [captureId, row.id, baseMinor, tipMinor, totalMinor, timestamp, JSON.stringify(iso), JSON.stringify(isoResponse)], (err2) => {
+          if (err2) return reply(500, { error: 'Failed to store capture' });
+          db.run("UPDATE transactions SET status = 'CAPTURED' WHERE id = ?", [row.id], (err3) => {
+            if (err3) return reply(500, { error: 'Failed to update transaction' });
+            reply(200, {
+              success: true,
+              original_transaction_id: row.id,
+              capture_id: captureId,
+              authorized_amount: authorizedMinor / 100,
+              base_amount: baseMinor / 100,
+              tip_amount: tipMinor / 100,
+              captured_amount: totalMinor / 100,
+              status: 'CAPTURED',
+              timestamp,
+              iso8583: iso,
+              iso8583_response: isoResponse
+            });
+          });
+        });
+    });
+  });
+});
+
+app.get('/api/transactions/:id/capture', (req, res) => {
+  db.get('SELECT id, amount FROM transactions WHERE id = ?', [req.params.id], (err, row) => {
+    if (err) return res.status(500).json({ error: 'Database error' });
+    if (!row) return res.status(404).json({ error: 'Transaction not found' });
+    db.get('SELECT * FROM captures WHERE transaction_id = ?', [row.id], (err2, c) => {
+      if (err2) return res.status(500).json({ error: 'Database error' });
+      if (!c) return res.status(404).json({ error: 'No capture for this transaction' });
+      res.json({
+        transaction_id: row.id,
+        capture_id: c.id,
+        authorized_amount: Math.round(Number(row.amount) * 100) / 100,
+        base_amount: c.base_minor / 100,
+        tip_amount: c.tip_minor / 100,
+        captured_amount: c.total_minor / 100,
+        timestamp: c.timestamp,
+        iso8583: JSON.parse(c.iso8583_message),
+        iso8583_response: JSON.parse(c.iso8583_response)
       });
     });
   });
@@ -821,6 +998,7 @@ app.post('/api/tools/emv-decode', (req, res) => {
 app.post('/api/admin/reset', (req, res) => {
   terminalConfig.reset();
   db.run('DELETE FROM apdu_traces');
+  db.run('DELETE FROM captures');
   db.run('DELETE FROM reversals');
   db.run('DELETE FROM refunds');
   db.run('DELETE FROM transactions', (err) => {
@@ -848,9 +1026,11 @@ initializeDatabase().then(() => {
   console.log('  POST /api/transactions/process        - Process a payment');
   console.log('  GET  /api/transactions/history        - View transaction history');
   console.log('  GET  /api/transactions/:id            - Get transaction details');
-  console.log('  POST /api/transactions/:id/refund     - Refund (APPROVED only; optional {amount}; capped)');
+  console.log('  POST /api/transactions/:id/refund     - Refund (APPROVED or CAPTURED; optional {amount}; capped)');
   console.log('  GET  /api/transactions/:id/refunds    - List refunds for a transaction');
-  console.log('  POST /api/transactions/:id/reversal   - Reverse an APPROVED auth with no refunds (0400)');
+  console.log('  POST /api/transactions/:id/reversal   - Reverse an APPROVED auth with no refunds, or void an AUTHORIZED tab (0400)');
+  console.log('  POST /api/transactions/:id/capture    - Capture a pre-auth with optional tip (0220/0230; capture_mode preauth)');
+  console.log('  GET  /api/transactions/:id/capture    - Stored capture (0220/0230)');
   console.log('  GET  /api/transactions/:id/apdu-trace - Card/terminal APDU trace, TVR/TSI/CVM/CID explained');
   console.log('  GET  /api/transactions/:id/device-log - Trace as a logcat (threadtime) device log\n');
   console.log('🧰 SUPPORT TOOLS:');

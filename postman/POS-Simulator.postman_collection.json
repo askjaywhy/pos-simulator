@@ -42,6 +42,18 @@
     {
       "key": "revId",
       "value": ""
+    },
+    {
+      "key": "tabId",
+      "value": ""
+    },
+    {
+      "key": "tabAuth6",
+      "value": ""
+    },
+    {
+      "key": "voidId",
+      "value": ""
     }
   ],
   "item": [
@@ -1974,6 +1986,504 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('HTTP 404', () => pm.response.to.have.status(404));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "4 Restaurant tab (pre-auth + tip)",
+      "description": "Runs once per Newman run. Open a tab for $50, capture with a tip within 20% tolerance, refund the total; void a second tab before capture.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.info.iteration > 0) { pm.execution.skipRequest(); }"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "Open tab $50 (preauth)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"card_number\": \"4111111111111111\",\n  \"exp_date\": \"{{exp_date}}\",\n  \"cvv\": \"{{cvv}}\",\n  \"amount\": 50.00,\n  \"capture_mode\": \"preauth\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('AUTHORIZED, capture_mode preauth, tolerance 20', () => {",
+                  "  pm.expect(b.status).to.eql('AUTHORIZED'); pm.expect(b.success).to.eql(true);",
+                  "  pm.expect(b.capture_mode).to.eql('preauth'); pm.expect(b.tip_tolerance_percent).to.eql(20);",
+                  "});",
+                  "pm.test('0100 identical to a sale (bitmap 7038000002C08200, DE3 000000)', () => {",
+                  "  pm.expect(b.iso8583.mti).to.eql('0100'); pm.expect(b.iso8583.fields['3'].value).to.eql('000000');",
+                  "});",
+                  "pm.collectionVariables.set('tabId', b.transaction_id);",
+                  "pm.collectionVariables.set('tabAuth6', String(b.auth_code).slice(-6));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refund before capture -> 422",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{tabId}}/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{tabId}}",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 422', () => pm.response.to.have.status(422));",
+                  "pm.test('capture or void first', () => pm.expect(pm.response.json().error).to.include('Capture or void'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Tip over 20% tolerance -> 422",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{tabId}}/capture",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{tabId}}",
+                "capture"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"tip_amount\": 10.01 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 422', () => pm.response.to.have.status(422));",
+                  "pm.test('max_capture_amount 60, tab still AUTHORIZED', () => { pm.expect(b.max_capture_amount).to.eql(60); pm.expect(b.status).to.eql('AUTHORIZED'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Capture with $8.50 tip (0220/0230)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{tabId}}/capture",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{tabId}}",
+                "capture"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"tip_amount\": 8.50 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const utils = {",
+                  "  // DE37 retrieval ref = first 12 alphanumerics of the original transaction id, uppercase",
+                  "  de37For: (id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase(),",
+                  "  // DE4: amount in minor units, n12",
+                  "  de4For: (amount) => String(Math.round(Number(amount) * 100)).padStart(12, '0'),",
+                  "  // 2 ASCII chars -> hex, e.g. \"51\" -> \"3531\"",
+                  "  hex: (s) => Array.from(String(s)).map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join(''),",
+                  "};",
+                  "const b = pm.response.json(), f = b.iso8583.fields, r = b.iso8583_response;",
+                  "pm.test('HTTP 200, CAPTURED 58.50', () => { pm.response.to.have.status(200); pm.expect(b.status).to.eql('CAPTURED'); pm.expect(b.captured_amount).to.eql(58.5); });",
+                  "pm.test('0220 bitmap 703800000EC08400, DE3 000000, DE4 = base + tip', () => {",
+                  "  pm.expect(b.iso8583.mti).to.eql('0220'); pm.expect(b.iso8583.bitmap).to.eql('703800000EC08400');",
+                  "  pm.expect(f['3'].value).to.eql('000000'); pm.expect(f['4'].value).to.eql('000000005850');",
+                  "});",
+                  "pm.test('DE37/DE38 link to the auth', () => {",
+                  "  pm.expect(f['37'].value).to.eql(utils.de37For(pm.collectionVariables.get('tabId')));",
+                  "  pm.expect(f['38'].value).to.eql(pm.collectionVariables.get('tabAuth6'));",
+                  "});",
+                  "pm.test('DE54 carries the tip (USD, credit, n12)', () => pm.expect(f['54'].value).to.match(/^00\\d{2}840C000000000850$/));",
+                  "pm.test('0230 bitmap 703800000E808000, DE39 00', () => { pm.expect(r.mti).to.eql('0230'); pm.expect(r.bitmap).to.eql('703800000E808000'); pm.expect(r.fields['39'].value).to.eql('00'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Capture twice -> 409",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{tabId}}/capture",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{tabId}}",
+                "capture"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"tip_amount\": 1 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 409', () => pm.response.to.have.status(409));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reversal after capture -> 422",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{tabId}}/reversal",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{tabId}}",
+                "reversal"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 422', () => pm.response.to.have.status(422));",
+                  "pm.test('refund instead', () => pm.expect(pm.response.json().error).to.include('must be refunded'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refund the captured total (tip included)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{tabId}}/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{tabId}}",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200, REFUNDED 58.50', () => { pm.response.to.have.status(200); pm.expect(b.status).to.eql('REFUNDED'); pm.expect(b.amount).to.eql(58.5); });",
+                  "pm.test('0200 DE4 000000005850', () => pm.expect(b.iso8583.fields['4'].value).to.eql('000000005850'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Open tab $40 to void",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"card_number\": \"4111111111111111\",\n  \"exp_date\": \"{{exp_date}}\",\n  \"cvv\": \"{{cvv}}\",\n  \"amount\": 40.00,\n  \"capture_mode\": \"preauth\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('AUTHORIZED', () => pm.expect(pm.response.json().status).to.eql('AUTHORIZED'));",
+                  "pm.collectionVariables.set('voidId', pm.response.json().transaction_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Void the tab (0400 at the authorized amount)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{voidId}}/reversal",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{voidId}}",
+                "reversal"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200, REVERSED', () => { pm.response.to.have.status(200); pm.expect(b.status).to.eql('REVERSED'); });",
+                  "pm.test('0400 DE4 000000004000', () => { pm.expect(b.iso8583.mti).to.eql('0400'); pm.expect(b.iso8583.fields['4'].value).to.eql('000000004000'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Capture a voided tab -> 422",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{voidId}}/capture",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{voidId}}",
+                "capture"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"tip_amount\": 2 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 422', () => pm.response.to.have.status(422));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unknown capture_mode -> 400",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"card_number\": \"4111111111111111\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": 5, \"capture_mode\": \"tab\" }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 400', () => pm.response.to.have.status(400));",
+                  "pm.test('names capture_mode', () => pm.expect(pm.response.json().error).to.include('Unsupported capture_mode'));"
                 ]
               }
             }

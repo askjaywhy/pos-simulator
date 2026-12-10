@@ -49,6 +49,7 @@ const ISO8583_FIELDS = {
   '42':  { name: 'Card Acceptor Identification Code', type: 'alphanumeric', length: 15, category: 'Merchant' },
   '49':  { name: 'Currency Code, Transaction', type: 'numeric', length: 3, category: 'Transaction' },
   '52':  { name: 'PIN Data', type: 'binary', length: 8, category: 'Security' },
+  '54':  { name: 'Additional Amounts', type: 'alphanumeric', length: 120, category: 'Transaction' },
   '55':  { name: 'Integrated Circuit Card (ICC) Data', type: 'binary', length: 255, category: 'Security' },
   '61':  { name: 'Point of Service (POS) Data', type: 'alphanumeric', length: 8, category: 'Terminal' },
   '62':  { name: 'Card Issuer\'s Network Identification Code', type: 'alphanumeric', length: 255, category: 'Card' },
@@ -658,10 +659,12 @@ function messageData(message) {
   };
 }
 
-// Follow-up messages for a stored transaction: 0200 (refund, DE3 200000) and 0400 (reversal,
-// DE3 000000). originalFields is the stored 0100 field map ({ '2': { value }, ... }); its DE2
-// is already truncated, so the follow-up never sees a full PAN. DE37 links to the original.
-function buildFollowUpMessage({ mti, processingCode, amountMinor, originalTransactionId, originalFields, now = new Date() }) {
+// Follow-up messages for a stored transaction: 0200 (refund, DE3 200000), 0400 (reversal,
+// DE3 000000) and 0220 (pre-auth completion, DE3 000000). originalFields is the stored 0100 field
+// map ({ '2': { value }, ... }); its DE2 is already truncated, so the follow-up never sees a full
+// PAN. DE37 links to the original. extraFields (optional, e.g. DE38/DE39/DE54 on a 0220) adds
+// fields; without it the 0200/0400 output is unchanged.
+function buildFollowUpMessage({ mti, processingCode, amountMinor, originalTransactionId, originalFields, extraFields = null, now = new Date() }) {
   const value = (de) => (originalFields && originalFields[de] ? originalFields[de].value : undefined);
   const stamp = localStamp(now);
   const msg = new ISO8583Message();
@@ -674,6 +677,31 @@ function buildFollowUpMessage({ mti, processingCode, amountMinor, originalTransa
   msg.setField('13', stamp.mmdd);
   msg.setField('37', retrievalRef(originalTransactionId));
   for (const de of ['41', '42', '49']) if (value(de)) msg.setField(de, value(de));
+  if (extraFields) {
+    for (const [de, v] of Object.entries(extraFields)) if (v !== undefined && v !== null && v !== '') msg.setField(de, v);
+  }
+  return messageData(msg);
+}
+
+// DE54 Additional Amounts, one amount: account type (n2) + amount type (n2) + currency (n3) +
+// sign (C/D) + amount (n12). Simulator convention: amount type 44 marks the gratuity (tip).
+// Networks define their own amount-type codes; check the scheme spec before treating this
+// value as a network fact.
+const GRATUITY_AMOUNT_TYPE = '44';
+function additionalAmount({ amountMinor, currencyNumeric: cur, amountType = GRATUITY_AMOUNT_TYPE, accountType = '00', sign = 'C' }) {
+  return accountType + amountType + String(cur).padStart(3, '0') + sign + String(amountMinor).padStart(12, '0');
+}
+
+// 0230: response to a 0220 completion advice. Echoes DE2 3 4 11 12 13 37 38 41 49 (as the 0110
+// echoes the 0100) and carries DE39.
+function buildCompletionResponse(completion, responseCode = '00') {
+  const msg = new ISO8583Message();
+  msg.setMTI('0230');
+  for (const de of ['2', '3', '4', '11', '12', '13', '37', '38', '41', '49']) {
+    const f = completion.fields[de];
+    if (f && f.value) msg.setField(de, f.value);
+  }
+  msg.setField('39', responseCode);
   return messageData(msg);
 }
 
@@ -690,6 +718,9 @@ module.exports = {
   localStamp,
   retrievalRef,
   buildFollowUpMessage,
+  additionalAmount,
+  buildCompletionResponse,
+  GRATUITY_AMOUNT_TYPE,
   CARD_AIP,
   atcFromStan,
   DEFAULT_TVR,

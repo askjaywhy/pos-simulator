@@ -40,8 +40,9 @@ Full guide: [`lab/README.md`](lab/README.md) · Java suite: [`lab/java-tests/REA
 ## 📋 Quick Features
 
 - ✅ **EMV TLV** - 28-tag dictionary; 18 tags plus 8A emitted in DE55, including everything commonly required for an online auth (82, 9F02, 9F03, 9F27, 9F36); TVR/TSI match the APDU trace at 1st GENERATE AC (simulated values, no real cryptogram)
-- ✅ **ISO 8583** - 0100 request and 0110 response, 0200 refund and 0400 reversal messages, plus a 24-field reference dictionary
+- ✅ **ISO 8583** - 0100 request and 0110 response, 0200 refund, 0400 reversal, 0220/0230 pre-auth completion, plus a 26-field reference dictionary
 - ✅ **Test Cards** - 4 approval brands and 4 decline codes (05, 41, 51, 54)
+- ✅ **Restaurant pre-auth + tip** - Opt-in `capture_mode: "preauth"` opens a tab (AUTHORIZED); `POST /:id/capture` adds the tip (0220/0230, DE54) within a 20% tolerance; void before capture, refund after
 - ✅ **RESTful API** - Transaction processing, history, refunds, EMV and ISO 8583 inspection
 - ✅ **APDU trace + decoder** - Every transaction gets a contact EMV kernel trace (C-APDU / R-APDU, status words, TVR/TSI/CVM/CID explained, logcat-style log); `tools/emv-decode.js` decodes TVR, TSI, CVM, CID, SW, TLV, DE55 and raw APDU logs
 - ✅ **Fault injection** - Opt-in `fault` on `/process`: app not found (6A82), PIN try limit (6983), malformed DE55, host timeout with timeout reversal, issuer 91/96, issuer authentication failure (6300), card removed before 2nd GENERATE AC. Each maps to an SDK-style error code (`ERR_*`)
@@ -180,13 +181,14 @@ POST /api/transactions/{id}/refund
 # Body (optional): { amount }   -- omit to refund whatever is still refundable
 # 200: { success, original_transaction_id, refund_id, amount, remaining_amount,
 #        status: REFUNDED | PARTIALLY_REFUNDED, timestamp }
-# 404 unknown id | 422 original not APPROVED | 400 invalid amount
+# 404 unknown id | 422 original not APPROVED / CAPTURED | 400 invalid amount
 # 409 over the remaining refundable amount (body includes remaining_amount)
 
 GET /api/transactions/{id}/refunds
 # Response: { transaction_id, refunds: [...], total_refunded, remaining_amount }
 ```
-Refunds are capped at the original amount (summed in integer minor units) and serialized
+Refunds are capped at the original amount (for a captured tab: the captured total, tip
+included), summed in integer minor units and serialized
 in-process, so concurrent refunds can't both pass the cap. Each refund builds a 0200
 (DE3 `200000`, DE37 = the original's retrieval reference), returned as `iso8583`.
 
@@ -194,9 +196,40 @@ in-process, so concurrent refunds can't both pass the cap. Each refund builds a 
 ```bash
 POST /api/transactions/{id}/reversal
 # 200: { success, original_transaction_id, reversal_id, amount, status: REVERSED, timestamp, iso8583 (0400) }
-# 404 unknown id | 422 not APPROVED (incl. already reversed) | 409 the transaction has refunds
+# 404 unknown id | 422 not APPROVED / AUTHORIZED (incl. already reversed; CAPTURED: refund instead)
+# 409 the transaction has refunds
 ```
-A reversed transaction can't be refunded.
+A reversed transaction can't be refunded. Reversing an AUTHORIZED pre-auth voids the tab (0400 at the
+authorized amount).
+
+### Restaurant Pre-auth and Tip (opt-in)
+```bash
+POST /api/transactions/process  { ..., "amount": 50.00, "capture_mode": "preauth" }   # sale (default) | preauth
+# Same 0100/0110 as a sale. Approval -> status AUTHORIZED, success true, plus
+# capture_mode, tip_tolerance_percent, capture (link), apdu_trace, device_log.
+
+POST /api/transactions/{id}/capture   { "tip_amount": 8.50, "amount": 50.00 }   # both optional
+# 200: { success, original_transaction_id, capture_id, authorized_amount, base_amount, tip_amount,
+#        captured_amount, status: CAPTURED, timestamp, iso8583 (0220), iso8583_response (0230) }
+# 404 unknown id | 409 already captured | 422 not AUTHORIZED | 400 invalid amount / tip_amount
+# 422 over tolerance: { error, authorized_amount, max_capture_amount, requested_amount, status: AUTHORIZED }
+
+GET /api/transactions/{id}/capture    # stored 0220/0230; 404 before capture
+```
+| Message | Fields |
+|---|---|
+| 0220 completion | DE2 (truncated), DE3 `000000`, DE4 = base + tip, new DE11, DE12/13, DE37 = original retrieval ref, DE38 = original auth code, DE39 `00`, DE41/42/49, DE54 = tip (only when tip > 0). Bitmap `703800000EC08400` with tip, `703800000EC08000` without |
+| 0230 response | echoes DE2 3 4 11 12 13 37 38 41 49, DE39 `00`. Bitmap `703800000E808000` |
+
+- `amount` = the final check before tip (default: the authorized amount). Tip 0 is allowed.
+- **Tolerance:** base + tip may exceed the authorized amount by `TIP_TOLERANCE_PCT` percent (env var,
+  default **20**). Over it: 422 and the tab stays open.
+- **DE54** = account type `00` + amount type `44` + currency (DE49) + `C` + tip n12. Amount type `44`
+  is a simulator convention for the gratuity; real networks define their own codes.
+- Not modelled: scheme-specific pre-auth / estimated-amount indicators, incremental auths, tip
+  re-adjust after capture, void after capture (needs batch close).
+- Status flow: `AUTHORIZED` → `CAPTURED` (capture) or `REVERSED` (void). Refund: `CAPTURED` only (not
+  `AUTHORIZED`). The stored status stays `CAPTURED` after refunds, as `APPROVED` does for sales.
 
 ### APDU Trace
 ```bash
@@ -307,7 +340,7 @@ GET /api/transactions/{id}/iso8583
 ```bash
 # Reference Data
 GET  /api/emv-tags                          # 24 EMV tags
-GET  /api/iso8583-fields                    # 24 ISO 8583 fields
+GET  /api/iso8583-fields                    # 26 ISO 8583 fields
 GET  /api/test-cards                        # Test card definitions
 
 # Transaction Processing
@@ -318,7 +351,9 @@ GET  /api/transactions/:id/emv                # EMV tag data
 GET  /api/transactions/:id/iso8583           # ISO 8583 data
 POST /api/transactions/:id/refund            # Refund (full or partial)
 GET  /api/transactions/:id/refunds           # Refunds recorded + remaining amount
-POST /api/transactions/:id/reversal          # Reverse an APPROVED auth with no refunds (0400)
+POST /api/transactions/:id/reversal          # Reverse an APPROVED auth with no refunds, or void an AUTHORIZED tab (0400)
+POST /api/transactions/:id/capture           # Capture a pre-auth with optional tip (0220/0230)
+GET  /api/transactions/:id/capture           # Stored capture
 GET  /api/transactions/:id/apdu-trace        # Card/terminal APDU trace, TVR/TSI/CVM/CID explained
 GET  /api/transactions/:id/device-log        # Trace as a logcat (threadtime) device log
 GET  /api/field55/inspect?scheme=visa        # Sample DE55 / ISO message, no transaction

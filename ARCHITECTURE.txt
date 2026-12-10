@@ -1,5 +1,5 @@
 POS SIMULATOR - ARCHITECTURE
-Updated 2026-11-17 (HEAD c5bf19f). Source of truth: backend/server.js, backend/emv-iso8583.js.
+Updated 2026-12-09 (HEAD 18e7db7 + pre-auth/tip). Source of truth: backend/server.js, backend/emv-iso8583.js.
 Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable number are fixed samples.
 
 =====================================================================================
@@ -16,7 +16,8 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
                   │     EMVTags         tag dictionary (24) + TLV build/decode
                   │     ISO8583Message  MTI, primary bitmap, fields, hex_message
                   │     EMVTransaction  builds the 0100 + DE55, sets the decision, builds the 0110
-                  │     buildFollowUpMessage   0200 refund / 0400 reversal
+                  │     buildFollowUpMessage   0200 refund / 0400 reversal / 0220 completion
+                  │     buildCompletionResponse 0230; additionalAmount (DE54)
                   │     maskPan, isCardExpired, simNow (SIM_NOW), currencyNumeric, nextStan
                   │
                   └─ SQLite :memory:  (data resets on restart or POST /api/admin/reset)
@@ -25,6 +26,8 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
                                        emv_tags, iso8583_message (0100), iso8583_response (0110)
                         refunds        id, transaction_id, amount, amount_minor, iso8583_message (0200)
                         reversals      id, transaction_id UNIQUE, amount_minor, iso8583_message (0400)
+                        captures       id, transaction_id UNIQUE, base_minor, tip_minor, total_minor,
+                                       iso8583_message (0220), iso8583_response (0230)
                         decline_rules  card_pattern (exact PAN), response_code, decline_reason
 
   Launcher: START_POS_SIMULATOR.bat -> Start-POS-Simulator.ps1 -> 3 windows
@@ -50,8 +53,10 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
   GET  /transactions/:id/iso8583       {iso8583: 0100, response: 0110}
   POST /transactions/:id/refund        optional {amount}; 0200
   GET  /transactions/:id/refunds       refunds, total_refunded, remaining_amount
-  POST /transactions/:id/reversal      0400, status -> REVERSED
-  POST /admin/reset                    clears transactions, refunds, reversals
+  POST /transactions/:id/reversal      0400, status -> REVERSED (APPROVED, or AUTHORIZED = void the tab)
+  POST /transactions/:id/capture       optional {amount, tip_amount}; 0220/0230, AUTHORIZED -> CAPTURED
+  GET  /transactions/:id/capture       stored capture
+  POST /admin/reset                    clears transactions, refunds, reversals, captures
 
 =====================================================================================
 3. AUTHORIZATION FLOW  (POST /transactions/process)
@@ -98,6 +103,10 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
 
   0200 refund     DE3 200000, DE4 refund amount, new STAN, DE37 = retrieval ref of the original
   0400 reversal   DE3 000000, DE4 original amount, new STAN, DE37 as above
+  0220 completion DE3 000000, DE4 = base + tip, new STAN, DE37 as above, DE38 = original auth code,
+                  DE39 00, DE54 = tip (only if > 0). Bitmap 703800000EC08400 (no tip ...EC08000)
+  0230 response   echoes DE2 3 4 11 12 13 37 38 41 49, DE39 00. Bitmap 703800000E808000
+    DE54 = 00 + 44 (gratuity, simulator convention) + DE49 + C + tip n12.
     DE37 = first 12 alphanumerics of the original transaction id, uppercase.
 
 =====================================================================================
@@ -128,6 +137,13 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
             Status REFUNDED or PARTIALLY_REFUNDED.                                   DEF-007
   Reversal: APPROVED only (422), not after any refund (409). Sets status REVERSED, so later
             refunds and reversals are 422.
+  Pre-auth (opt-in capture_mode preauth on /process): same 0100/0110 as a sale; an approval is
+            stored AUTHORIZED. Capture: AUTHORIZED only (422; 409 if CAPTURED); base + tip
+            <= authorized x (100 + TIP_TOLERANCE_PCT)/100 (env, default 20), else 422 and the tab
+            stays AUTHORIZED. Refund: CAPTURED like APPROVED, cap = captured total; AUTHORIZED 422
+            ("Capture or void ..."). Reversal: AUTHORIZED = void (0400 at the authorized amount);
+            CAPTURED 422 ("must be refunded"). Every other status keeps the old 422 messages.
+  Capture shares the same lock.
   Both run through one in-process lock, so concurrent requests can't both pass the checks.
 
 =====================================================================================
