@@ -64,7 +64,7 @@ If scripts are blocked: `powershell -ExecutionPolicy Bypass -File .\Start-Lab.ps
 ```powershell
 docker compose run --rm traffic                    # 100 mixed transactions at 2 TPS (approvals + 51/41 declines)
 docker compose run --rm -e COUNT=500 -e TPS=10 traffic
-docker compose run --rm verify                     # source-to-target check (33): sale, refund, reversal, pre-auth capture, partial approval
+docker compose run --rm verify                     # source-to-target check (41): sale, refund, reversal, pre-auth capture, partial approval, batch settlement
 docker compose logs -f tx-producer tx-sinks        # watch messages flow
 docker exec -it pos-postgres psql -U poslab -d poslab
 .\Stop-Lab.ps1            # stop (keeps data)
@@ -82,11 +82,12 @@ docker exec -it pos-postgres psql -U poslab -d poslab
 **SQL / backend data validation**
 5. Run `sql/practice-queries.sql`. Queries 3 and 4 should return 0 rows. Each one is a data-quality rule.
 6. Pick a transaction in the simulator UI. Find it by `id` in Postgres and in Splunk, then compare every field. This is what `verify.js` automates.
+7. Settlement reconciliation: close a batch for a merchant (`POST http://localhost:3001/api/batches/close {"merchant_id":"M"}`), then compare its `currency_totals` with `SELECT SUM(COALESCE(captured_amount, amount)), SUM(refunded_amount) FROM card_transactions WHERE merchant_id = 'M' AND status IN ('APPROVED','CAPTURED')`. `verify` scenario E does this automatically, and checks the clearing file's trailer and hash total too.
 
 **Splunk**
-7. The dashboard is a starting point. Add panels for average ticket by merchant, declines in the last 5 minutes, and transactions over $500.
-8. Build an alert that fires when the approval rate drops below 85% in a 5-minute window. Test it with heavy decline traffic.
-9. Search the pipeline itself: `index=* sourcetype="pos:transaction" | stats count by kafka_partition`.
+8. The dashboard is a starting point. Add panels for average ticket by merchant, declines in the last 5 minutes, and transactions over $500.
+9. Build an alert that fires when the approval rate drops below 85% in a 5-minute window. Test it with heavy decline traffic.
+10. Search the pipeline itself: `index=* sourcetype="pos:transaction" | stats count by kafka_partition`.
 
 ## Fraud & chargeback module (risk-service)
 

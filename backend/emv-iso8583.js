@@ -41,6 +41,7 @@ const ISO8583_FIELDS = {
   '11':  { name: 'System Trace Audit Number (STAN)', type: 'numeric', length: 6, category: 'Transaction' },
   '12':  { name: 'Time, Transaction (hhmmss)', type: 'numeric', length: 6, category: 'Transaction' },
   '13':  { name: 'Date, Transaction (MMDD)', type: 'numeric', length: 4, category: 'Transaction' },
+  '15':  { name: 'Date, Settlement (MMDD)', type: 'numeric', length: 4, category: 'Settlement' },
   '22':  { name: 'POS Entry Mode', type: 'numeric', length: 3, category: 'Terminal' },
   '37':  { name: 'Retrieval Reference Number', type: 'alphanumeric', length: 12, category: 'Transaction' },
   '38':  { name: 'Authorization Identification Response', type: 'alphanumeric', length: 6, category: 'Response' },
@@ -48,17 +49,23 @@ const ISO8583_FIELDS = {
   '41':  { name: 'Card Acceptor Terminal Identification', type: 'alphanumeric', length: 8, category: 'Terminal' },
   '42':  { name: 'Card Acceptor Identification Code', type: 'alphanumeric', length: 15, category: 'Merchant' },
   '49':  { name: 'Currency Code, Transaction', type: 'numeric', length: 3, category: 'Transaction' },
+  '50':  { name: 'Currency Code, Settlement', type: 'numeric', length: 3, category: 'Settlement' },
   '52':  { name: 'PIN Data', type: 'binary', length: 8, category: 'Security' },
   '54':  { name: 'Additional Amounts', type: 'alphanumeric', length: 120, category: 'Transaction' },
   '55':  { name: 'Integrated Circuit Card (ICC) Data', type: 'binary', length: 255, category: 'Security' },
   '61':  { name: 'Point of Service (POS) Data', type: 'alphanumeric', length: 8, category: 'Terminal' },
   '62':  { name: 'Card Issuer\'s Network Identification Code', type: 'alphanumeric', length: 255, category: 'Card' },
   '63':  { name: 'POS Data Code', type: 'alphanumeric', length: 255, category: 'Terminal' },
+  '74':  { name: 'Credits, Number', type: 'numeric', length: 10, category: 'Settlement' },
+  '76':  { name: 'Debits, Number', type: 'numeric', length: 10, category: 'Settlement' },
+  '86':  { name: 'Credits, Amount', type: 'numeric', length: 16, category: 'Settlement' },
+  '88':  { name: 'Debits, Amount', type: 'numeric', length: 16, category: 'Settlement' },
   '95':  { name: 'Terminal Verification Results', type: 'binary', length: 5, category: 'Security' },
   '99':  { name: 'Transaction PIN Data', type: 'binary', length: 8, category: 'Security' },
   '100': { name: 'Receiving Institution Identification Code', type: 'numeric', length: 11, category: 'Institutional' },
   '102': { name: 'Account Identification 1', type: 'alphanumeric', length: 28, category: 'Account' },
-  '103': { name: 'Account Identification 2', type: 'alphanumeric', length: 28, category: 'Account' }
+  '103': { name: 'Account Identification 2', type: 'alphanumeric', length: 28, category: 'Account' },
+  '97':  { name: 'Amount, Net Settlement', type: 'x+n', length: 17, category: 'Settlement' }
 };
 
 // ------------------------
@@ -309,10 +316,20 @@ class EMVTags {
 // ISO8583Message
 // ------------------------
 
+// Set bit n (1-based, left to right) in a 16-hex-character bitmap.
+function setBit(bitmapHex, n) {
+  const pos = Math.floor((n - 1) / 8) * 2;
+  const byteValue = parseInt(bitmapHex.substr(pos, 2), 16) | (1 << (7 - ((n - 1) % 8)));
+  return bitmapHex.slice(0, pos) + byteValue.toString(16).padStart(2, '0').toUpperCase() + bitmapHex.slice(pos + 2);
+}
+
 class ISO8583Message {
   constructor() {
     this.mti = '0100'; // Payment Request
     this.bitmap = '0000000000000000';
+    // Secondary bitmap (DE65-128): null until such a field is set, so every message that only
+    // uses DE2-64 keeps exactly its old primary bitmap and hex.
+    this.secondaryBitmap = null;
     this.fields = {};
     this.fieldDefinitions = {};
     Object.assign(this.fieldDefinitions, ISO8583_FIELDS);
@@ -340,6 +357,12 @@ class ISO8583Message {
       this.bitmap = this.bitmap.slice(0, pos)
         + byteValue.toString(16).padStart(2, '0').toUpperCase()
         + this.bitmap.slice(pos + 2);
+    } else if (fieldNumber >= 65 && fieldNumber <= 128) {
+      // Settlement (0500/0510): bit 1 of the primary bitmap flags the secondary bitmap,
+      // which marks DE65-128 the same way (byte N at hex characters 2N and 2N+1).
+      if (this.secondaryBitmap === null) this.secondaryBitmap = '0000000000000000';
+      this.bitmap = setBit(this.bitmap, 1);
+      this.secondaryBitmap = setBit(this.secondaryBitmap, fieldNumber - 64);
     }
   }
 
@@ -359,12 +382,16 @@ class ISO8583Message {
     return this.bitmap;
   }
 
+  getSecondaryBitmap() {
+    return this.secondaryBitmap;
+  }
+
   getFields() {
     return this.fieldDefinitions;
   }
 
   toHex(fields = this.fields) {
-    let hex = this.mti + this.bitmap;
+    let hex = this.mti + this.bitmap + (this.secondaryBitmap || '');
     for (const [field, value] of Object.entries(fields)) {
       const str = value.toString();
       hex += Buffer.from(str, 'utf8').toString('hex').toUpperCase();
@@ -661,12 +688,17 @@ function messageData(message) {
     fields[fieldNum] = { name: def.name, value: outFields[fieldNum] || '', type: def.type };
   }
 
-  return {
+  const out = {
     mti: message.mti,
     bitmap: message.getBitmap(),
     fields,
     hex_message: message.toHex(outFields)
   };
+  // Only messages with DE65-128 (0500/0510) carry a secondary bitmap; others keep their keys.
+  if (message.getSecondaryBitmap()) {
+    return { mti: out.mti, bitmap: out.bitmap, secondary_bitmap: message.getSecondaryBitmap(), fields, hex_message: out.hex_message };
+  }
+  return out;
 }
 
 // Follow-up messages for a stored transaction: 0200 (refund, DE3 200000), 0400 (reversal,
@@ -715,7 +747,45 @@ function buildCompletionResponse(completion, responseCode = '00') {
   return messageData(msg);
 }
 
+// 0500 reconciliation request for one batch and one currency, and its 0510 response.
+// Simulator convention: sales are debits (DE76/DE88), refunds are credits (DE74/DE86).
+// DE97 = debits - credits, signed: C = net amount due to the merchant, D = net owed by it.
+function buildReconciliation({ terminalId, merchantId, currencyNumeric: cur, debitsCount, debitsMinor, creditsCount, creditsMinor, now = new Date() }) {
+  const stamp = localStamp(now);
+  const net = debitsMinor - creditsMinor;
+  const msg = new ISO8583Message();
+  msg.setMTI('0500');
+  msg.setField('11', nextStan());
+  msg.setField('12', stamp.hhmmss);
+  msg.setField('13', stamp.mmdd);
+  msg.setField('15', stamp.mmdd);
+  msg.setField('41', String(terminalId).padEnd(8, ' ').slice(0, 8));
+  msg.setField('42', String(merchantId).padEnd(15, ' ').slice(0, 15));
+  msg.setField('50', String(cur).padStart(3, '0'));
+  msg.setField('74', String(creditsCount).padStart(10, '0'));
+  msg.setField('76', String(debitsCount).padStart(10, '0'));
+  msg.setField('86', String(creditsMinor).padStart(16, '0'));
+  msg.setField('88', String(debitsMinor).padStart(16, '0'));
+  msg.setField('97', (net >= 0 ? 'C' : 'D') + String(Math.abs(net)).padStart(16, '0'));
+  return messageData(msg);
+}
+
+// 0510: echoes the 0500's DE11-15, 41, 42, 50, 74-97 and adds DE39 (00 = in balance,
+// 95 = reconcile error).
+function buildReconciliationResponse(request, responseCode = '00') {
+  const msg = new ISO8583Message();
+  msg.setMTI('0510');
+  for (const de of ['11', '12', '13', '15', '41', '42', '50', '74', '76', '86', '88', '97']) {
+    const f = request.fields[de];
+    if (f && f.value) msg.setField(de, f.value);
+  }
+  msg.setField('39', responseCode);
+  return messageData(msg);
+}
+
 module.exports = {
+  buildReconciliation,
+  buildReconciliationResponse,
   EMVTags,
   ISO8583Message,
   EMVTransaction,

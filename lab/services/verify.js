@@ -9,6 +9,10 @@
 //      adds the captured total and tip.
 //   D. Partial approval: prepaid card (balance 25.00) asked for 40.00 with partial_auth; both
 //      targets must show APPROVED with DE39 10 at the approved amount (25.00).
+//   E. Batch settlement: a sale with a refund, a partial approval and a captured tab for a
+//      merchant of its own; wait until Postgres has the final versions, close the batch, then
+//      reconcile the host's batch totals with Postgres (count, sales, refunds, net) and the
+//      clearing file with the batch (hash total, record count, trailer net).
 //
 // Each scenario waits until the first version is in Postgres before changing the
 // transaction, so versions are deterministic (seq 1, then seq 2).
@@ -192,12 +196,58 @@ async function scenarioPartial() {
   check('splunk', 'partial: response_code', '10', sp.value.latest.response_code);
 }
 
+async function scenarioSettlement() {
+  const merchant = `VERIFY-E-${Date.now().toString(36).toUpperCase()}`;
+  const visa = await sale('30.00', { merchant_id: merchant });
+  await sale('40.00', { merchant_id: merchant, card_number: '4000000000000606', partial_auth: true });
+  const tab = await sale('20.00', { merchant_id: merchant, capture_mode: 'preauth' });
+  await sim('POST', `/transactions/${tab.transaction_id}/capture`, { tip_amount: 4 });
+  await sim('POST', `/transactions/${visa.transaction_id}/refund`, { amount: 3 });
+  console.log(`\nE. Settlement for ${merchant}: Visa 30.00 (refund 3.00), partial 25.00 of 40.00, tab 20.00 + tip 4.00`);
+
+  // Wait until Postgres holds the final version of every transaction (refund and capture applied)
+  const pgSettle = await waitFor('Postgres settlement rows', async () => {
+    const { rows } = await pool.query(
+      `SELECT COUNT(*)::int AS n,
+              COALESCE(SUM(COALESCE(captured_amount, amount)), 0) AS sales,
+              COALESCE(SUM(refunded_amount), 0) AS refunds,
+              COUNT(*) FILTER (WHERE status = 'CAPTURED')::int AS captured
+       FROM card_transactions WHERE merchant_id = $1 AND status IN ('APPROVED', 'CAPTURED')`, [merchant]);
+    const r = rows[0];
+    return r.n === 3 && r.captured === 1 && Number(r.refunds) === 3 ? r : null;
+  });
+  console.log(`   Postgres: final versions in ${(pgSettle.ms / 1000).toFixed(1)}s`);
+
+  const res = await fetch(`${POS_API}/batches/close`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ merchant_id: merchant }),
+  });
+  check('simulator', 'settlement: batch closed', 201, res.status);
+  const batch = await res.json();
+  const usd = (batch.currency_totals || []).find((t) => t.currency === 'USD') || {};
+  const pg = pgSettle.value;
+  console.log(`   Batch ${batch.batch_no}: ${batch.item_count} items, net ${money(usd.net_amount)}`);
+  check('postgres', 'settlement: sale count = batch', usd.sale_count, pg.n);
+  check('postgres', 'settlement: sales = batch', money(usd.sale_amount), money(pg.sales));
+  check('postgres', 'settlement: refunds = batch', money(usd.refund_amount), money(pg.refunds));
+  check('postgres', 'settlement: net = batch', money(usd.net_amount), money(Number(pg.sales) - Number(pg.refunds)));
+
+  // Clearing file vs batch: F record (record count, hash total) and the USD trailer's net
+  const file = await (await fetch(`${POS_API.replace(/\/api$/, '')}${batch.clearing_file.url}`)).text();
+  const lines = file.split('\n').filter((l) => l.length);
+  const f = lines[lines.length - 1];
+  const t = lines.find((l) => l[0] === 'T' && l.slice(1, 4) === 'USD') || '';
+  check('clearing-file', 'settlement: record count', lines.length, Number(f.slice(1, 9)));
+  check('clearing-file', 'settlement: hash total = sales + refunds', money(usd.sale_amount + usd.refund_amount), money(Number(f.slice(17, 35)) / 100));
+  check('clearing-file', 'settlement: trailer net = batch', money(usd.net_amount), money((t[52] === 'D' ? -1 : 1) * Number(t.slice(53, 69)) / 100));
+}
+
 async function main() {
-  console.log('verify v5 (sale, refund, reversal, pre-auth capture, partial approval; Splunk parses _raw, latest by seq)');
+  console.log('verify v6 (sale, refund, reversal, pre-auth capture, partial approval, batch settlement; Splunk parses _raw, latest by seq)');
   await scenarioSale();
   await scenarioReversal();
   await scenarioPreauth();
   await scenarioPartial();
+  await scenarioSettlement();
 
   console.log('');
   console.table(results);

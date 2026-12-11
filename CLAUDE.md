@@ -49,6 +49,13 @@ page-object UI test layer for this simulator. These rules bind all of them.
   or the token. No extra response keys on a 59. Spec: `card-blocks.spec.js` (14), card
   `4242424242424242` only, every test releases its blocks (a leftover block on a shared card
   breaks other suites). The lab risk service pushes blocks here (`lab/risk/issuer.js`).
+- **Batch settlement:** `GET /api/batches/open`, `POST /api/batches/close` {merchant_id?},
+  `GET /api/batches[/:id[/clearing-file]]`. Close settles APPROVED/CAPTURED sales and refunds for
+  ONE merchant; holds AUTHORIZED tabs and tenders of unpaid orders. A settled sale can't be
+  reversed (422). 0500/0510 use a **secondary bitmap**; every other message must keep its
+  primary-only bitmap (`batch-settlement.spec.js` asserts it). Spec (18) closes a unique merchant
+  per test: **never close `MERCHANT01` in a spec** (it would settle other suites' sales). Parser
+  for the clearing file: `backend/clearing-file.js`.
 
 ## Test cards (from `backend/server.js` TEST_CARDS and the UI dropdown)
 | Card (mask in output) | Brand | Expected |

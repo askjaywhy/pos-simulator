@@ -74,6 +74,22 @@
     {
       "key": "c1BlockId",
       "value": ""
+    },
+    {
+      "key": "b7Merchant",
+      "value": ""
+    },
+    {
+      "key": "b7Sale",
+      "value": ""
+    },
+    {
+      "key": "b7Rev",
+      "value": ""
+    },
+    {
+      "key": "b7Batch",
+      "value": ""
     }
   ],
   "item": [
@@ -3391,6 +3407,510 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('HTTP 409', () => pm.response.to.have.status(409));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "7 Batch close + settlement",
+      "description": "Runs once per Newman run, on its own merchant id (NEWMAN-<time>), so it never settles another folder's or suite's transactions. Sales at approved amounts, a refund (credit), a reversal (excluded); preview; close with 0500/0510 (secondary bitmap, DE74/76/86/88/97); the clearing file (120-character records, hash total); a settled sale can't be reversed but can be refunded, which settles in batch 2 (DE97 D); an empty close is 422.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.info.iteration > 0) { pm.execution.skipRequest(); }"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "Sale Visa 50 for a fresh merchant",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"card_number\": \"4111111111111111\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": 50, \"merchant_id\": \"{{b7Merchant}}\" }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// One merchant per run: closing a batch only ever settles this run's transactions",
+                  "pm.collectionVariables.set('b7Merchant', 'NEWMAN-' + Date.now().toString(36).toUpperCase());"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200, APPROVED', () => { pm.response.to.have.status(200); pm.expect(b.response_code).to.eql('00'); });",
+                  "pm.collectionVariables.set('b7Sale', b.transaction_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Sale MC 20",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"card_number\": \"5555555555554444\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": 20, \"merchant_id\": \"{{b7Merchant}}\" }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200, APPROVED', () => { pm.response.to.have.status(200); pm.expect(pm.response.json().response_code).to.eql('00'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refund 5.00 of the Visa sale",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{b7Sale}}/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{b7Sale}}",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"amount\": 5 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Sale Discover 9 (to reverse)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"card_number\": \"6011111111111117\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": 9, \"merchant_id\": \"{{b7Merchant}}\" }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.collectionVariables.set('b7Rev', pm.response.json().transaction_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reverse the Discover sale",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{b7Rev}}/reversal",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{b7Rev}}",
+                "reversal"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200, REVERSED', () => { pm.response.to.have.status(200); pm.expect(pm.response.json().status).to.eql('REVERSED'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Open batch preview -> 2 sales, 1 refund, net 65.00",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/batches/open?merchant_id={{b7Merchant}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "batches",
+                "open"
+              ],
+              "query": [
+                {
+                  "key": "merchant_id",
+                  "value": "{{b7Merchant}}"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200, 3 items (the reversal does not settle)', () => { pm.response.to.have.status(200); pm.expect(b.item_count).to.eql(3); });",
+                  "pm.test('USD totals', () => pm.expect(b.currency_totals).to.eql([{ currency: 'USD', sale_count: 2, sale_amount: 70, refund_count: 1, refund_amount: 5, net_amount: 65 }]));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Close the batch -> 201, 0500 with secondary bitmap",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/batches/close",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "batches",
+                "close"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"merchant_id\": \"{{b7Merchant}}\" }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 201, CLOSED, batch 1', () => { pm.response.to.have.status(201); pm.expect(b.status).to.eql('CLOSED'); pm.expect(b.batch_no).to.eql(1); });",
+                  "pm.test('net 65.00', () => pm.expect(b.currency_totals[0].net_amount).to.eql(65));",
+                  "const r = b.reconciliation[0];",
+                  "pm.test('0500: bit 1 set, secondary bitmap DE74/76/86/88/97', () => { pm.expect(r.request.mti).to.eql('0500'); pm.expect(r.request.bitmap).to.eql('803A000000C04000'); pm.expect(r.request.secondary_bitmap).to.eql('0050050080000000'); });",
+                  "pm.test('DE97 C 6500, DE88 7000, DE86 500', () => { pm.expect(r.request.fields['97'].value).to.eql('C0000000000006500'); pm.expect(r.request.fields['88'].value).to.eql('0000000000007000'); pm.expect(r.request.fields['86'].value).to.eql('0000000000000500'); });",
+                  "pm.test('0510 DE39 00', () => { pm.expect(r.response.mti).to.eql('0510'); pm.expect(r.response.fields['39'].value).to.eql('00'); });",
+                  "pm.collectionVariables.set('b7Batch', b.batch_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Clearing file -> fixed width, hash total 75.00",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/batches/{{b7Batch}}/clearing-file",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "batches",
+                "{{b7Batch}}",
+                "clearing-file"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const lines = pm.response.text().split('\\n').filter((l) => l.length);",
+                  "pm.test('HTTP 200 text/plain', () => { pm.response.to.have.status(200); pm.expect(pm.response.headers.get('Content-Type')).to.include('text/plain'); });",
+                  "pm.test('every record is 120 characters', () => lines.forEach((l) => pm.expect(l.length).to.eql(120)));",
+                  "pm.test('H, 3 D, 1 T, F', () => pm.expect(lines.map((l) => l[0]).join('')).to.eql('HDDDTF'));",
+                  "pm.test('F: 6 records, 3 details, hash total 7500', () => { const f = lines[lines.length - 1]; pm.expect(Number(f.slice(1, 9))).to.eql(6); pm.expect(Number(f.slice(9, 17))).to.eql(3); pm.expect(Number(f.slice(17, 35))).to.eql(7500); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reverse the settled Visa sale -> 422",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{b7Sale}}/reversal",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{b7Sale}}",
+                "reversal"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 422, refund instead', () => { pm.response.to.have.status(422); pm.expect(pm.response.json().error).to.include('refund it instead'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refund 1.00 of the settled sale -> 200",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{b7Sale}}/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{b7Sale}}",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"amount\": 1 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Close batch 2 -> refund only, DE97 D",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/batches/close",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "batches",
+                "close"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"merchant_id\": \"{{b7Merchant}}\" }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 201, batch 2', () => { pm.response.to.have.status(201); pm.expect(b.batch_no).to.eql(2); });",
+                  "pm.test('net -1.00, DE97 D 100', () => { pm.expect(b.currency_totals[0].net_amount).to.eql(-1); pm.expect(b.reconciliation[0].request.fields['97'].value).to.eql('D0000000000000100'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Close again -> 422 nothing to settle",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/batches/close",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "batches",
+                "close"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"merchant_id\": \"{{b7Merchant}}\" }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 422', () => { pm.response.to.have.status(422); pm.expect(pm.response.json().error).to.eql('Nothing to settle'); });"
                 ]
               }
             }

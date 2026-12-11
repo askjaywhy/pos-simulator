@@ -6,8 +6,10 @@ const cors = require('cors');
 const bodyParser = require('body-parser');
 const {
   EMVTags, ISO8583Message, EMVTransaction, isCardExpired, simNow,
-  currencyNumeric, CURRENCIES, buildFollowUpMessage, additionalAmount, buildCompletionResponse
+  currencyNumeric, CURRENCIES, buildFollowUpMessage, additionalAmount, buildCompletionResponse,
+  retrievalRef, buildReconciliation, buildReconciliationResponse
 } = require('./emv-iso8583');
+const { buildClearingFile } = require('./clearing-file');
 const { FAULTS, listFaults, buildTrace, TTQ, TERMINAL_ERRORS } = require('./apdu-trace');
 const decoder = require('./emv-decoder');
 const terminalConfig = require('./terminal-config');
@@ -194,6 +196,40 @@ function initializeDatabase() {
         if (err) reject(err);
       });
       db.run('CREATE UNIQUE INDEX IF NOT EXISTS ux_card_blocks_active ON card_blocks (token) WHERE active = 1', (err) => {
+        if (err) reject(err);
+      });
+
+      // Batch settlement: a close freezes what settles for one merchant (batch_items), with
+      // totals, an 0500/0510 per currency and a clearing file. Items are assigned at close time
+      // only, so authorization never changes; UNIQUE(item_type, ref_id) stops double settlement.
+      db.run(`
+        CREATE TABLE IF NOT EXISTS batches (
+          id TEXT PRIMARY KEY,
+          merchant_id TEXT NOT NULL,
+          terminal_id TEXT NOT NULL,
+          batch_no INTEGER NOT NULL,
+          status TEXT NOT NULL,
+          closed_at TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          clearing_file TEXT NOT NULL,
+          UNIQUE (merchant_id, batch_no)
+        )
+      `, (err) => {
+        if (err) reject(err);
+      });
+      db.run(`
+        CREATE TABLE IF NOT EXISTS batch_items (
+          batch_id TEXT NOT NULL,
+          item_type TEXT NOT NULL,
+          ref_id TEXT NOT NULL,
+          transaction_id TEXT NOT NULL,
+          card_brand TEXT,
+          currency TEXT NOT NULL,
+          amount_minor INTEGER NOT NULL,
+          item_time TEXT,
+          UNIQUE (item_type, ref_id)
+        )
+      `, (err) => {
         if (err) reject(err);
       });
 
@@ -935,6 +971,13 @@ app.post('/api/transactions/:id/reversal', (req, res) => {
         return reply(422, { error: 'Only APPROVED transactions can be reversed', status: row.status });
       }
 
+      settledBatchOf(row.id, (errS, batch) => {
+        if (errS) return reply(500, { error: 'Database error' });
+        // A reversal voids an unsettled authorization; once settled, only a refund moves money back.
+        if (batch) {
+          return reply(422, { error: `Transaction is settled (batch ${batch.batch_no}); refund it instead`, batch_id: batch.id, batch_no: batch.batch_no });
+        }
+
       orderOfTransaction(row.id, (errO, order) => {
         if (errO) return reply(500, { error: 'Database error' });
         if (order) {
@@ -975,6 +1018,7 @@ app.post('/api/transactions/:id/reversal', (req, res) => {
               });
             });
           });
+      });
       });
       });
     });
@@ -1487,11 +1531,237 @@ app.get('/api/cards/blocks', async (req, res) => {
   }
 });
 
+// ---------- Batch settlement (end-of-day close) ----------
+// What settles for a merchant (never assigned at authorization, only here):
+//   sale    APPROVED (DE39 00 or 10, stored = approved amount) or CAPTURED (captured total)
+//   refund  every refund row, in the batch open when it was made (credit)
+// Held back: AUTHORIZED tabs (settle once captured) and card tenders of unpaid orders (settle once
+// the order is PAID, so a void never meets a settled tender). Declines, reversals, TERMINATED and
+// fault statuses never settle; cash never enters transactions.
+
+function settledBatchOf(transactionId, cb) {
+  db.get(`SELECT b.id, b.batch_no FROM batch_items i JOIN batches b ON b.id = i.batch_id
+          WHERE i.item_type = 'sale' AND i.ref_id = ?`, [transactionId], cb);
+}
+
+// transactions.timestamp is SQLite CURRENT_TIMESTAMP: UTC 'YYYY-MM-DD HH:MM:SS' with no zone
+const isoTime = (ts) => (typeof ts === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(ts) ? ts.replace(' ', 'T') + 'Z' : ts);
+
+const truncatedPan = (row) => {
+  try {
+    const iso = JSON.parse(row.iso8583_message);
+    return iso && iso.fields && iso.fields['2'] ? iso.fields['2'].value : row.card_number_masked;
+  } catch (e) {
+    return row.card_number_masked;
+  }
+};
+
+async function pendingSettlement(merchantId) {
+  const sales = await dbAll(
+    `SELECT t.*, c.total_minor AS captured_minor, c.timestamp AS captured_at
+     FROM transactions t
+     LEFT JOIN captures c ON c.transaction_id = t.id
+     LEFT JOIN batch_items bi ON bi.item_type = 'sale' AND bi.ref_id = t.id
+     LEFT JOIN order_tenders ot ON ot.transaction_id = t.id
+     LEFT JOIN orders o ON o.id = ot.order_id
+     WHERE t.merchant_id IS ? AND t.status IN ('APPROVED', 'CAPTURED') AND bi.ref_id IS NULL
+       AND (o.id IS NULL OR o.status = 'PAID')
+     ORDER BY t.timestamp, t.id`, [merchantId]);
+  const refunds = await dbAll(
+    `SELECT r.id AS refund_id, r.amount_minor, r.timestamp AS refunded_at, t.*
+     FROM refunds r JOIN transactions t ON t.id = r.transaction_id
+     LEFT JOIN batch_items bi ON bi.item_type = 'refund' AND bi.ref_id = r.id
+     WHERE t.merchant_id IS ? AND bi.ref_id IS NULL
+     ORDER BY r.timestamp, r.id`, [merchantId]);
+  const held = await dbGet(
+    `SELECT
+       (SELECT COUNT(*) FROM transactions WHERE merchant_id IS ? AND status = 'AUTHORIZED') AS open_tabs,
+       (SELECT COUNT(*) FROM transactions t JOIN order_tenders ot ON ot.transaction_id = t.id
+          JOIN orders o ON o.id = ot.order_id
+        WHERE t.merchant_id IS ? AND t.status IN ('APPROVED', 'CAPTURED') AND o.status <> 'PAID') AS unpaid_order_tenders`,
+    [merchantId, merchantId]);
+
+  const items = [
+    ...sales.map((t) => ({
+      item_type: 'sale', ref_id: t.id, transaction_id: t.id, card_brand: t.card_brand, currency: t.currency,
+      amount_minor: t.status === 'CAPTURED' && t.captured_minor !== null ? t.captured_minor : Math.round(Number(t.amount) * 100),
+      item_time: t.status === 'CAPTURED' && t.captured_at ? t.captured_at : isoTime(t.timestamp),
+      pan: truncatedPan(t), auth_code: t.auth_code, rrn: retrievalRef(t.id), status: t.status
+    })),
+    ...refunds.map((r) => ({
+      item_type: 'refund', ref_id: r.refund_id, transaction_id: r.id, card_brand: r.card_brand, currency: r.currency,
+      amount_minor: r.amount_minor, item_time: r.refunded_at, pan: truncatedPan(r), auth_code: r.auth_code,
+      rrn: retrievalRef(r.id), status: 'REFUND'
+    }))
+  ];
+  return { items, held: { open_tabs: held.open_tabs, unpaid_order_tenders: held.unpaid_order_tenders } };
+}
+
+// Totals per currency + brand and per currency, in minor units (and as decimals for output)
+function settlementTotals(items) {
+  const add = (map, key, base, it) => {
+    const t = map.get(key) || { ...base, sale_count: 0, sale_minor: 0, refund_count: 0, refund_minor: 0 };
+    if (it.item_type === 'sale') { t.sale_count += 1; t.sale_minor += it.amount_minor; } else { t.refund_count += 1; t.refund_minor += it.amount_minor; }
+    map.set(key, t);
+  };
+  const byBrand = new Map();
+  const byCurrency = new Map();
+  for (const it of items) {
+    add(byBrand, `${it.currency}|${it.card_brand}`, { currency: it.currency, brand: it.card_brand }, it);
+    add(byCurrency, it.currency, { currency: it.currency }, it);
+  }
+  const finish = (t) => ({ ...t, net_minor: t.sale_minor - t.refund_minor });
+  const sortKey = (a, b) => (a.currency + (a.brand || '')).localeCompare(b.currency + (b.brand || ''));
+  return { by_brand: [...byBrand.values()].map(finish).sort(sortKey), by_currency: [...byCurrency.values()].map(finish).sort(sortKey) };
+}
+
+const money = (minor) => Math.round(minor) / 100;
+const totalsOut = (t) => ({
+  currency: t.currency,
+  ...(t.brand !== undefined ? { brand: t.brand } : {}),
+  sale_count: t.sale_count, sale_amount: money(t.sale_minor),
+  refund_count: t.refund_count, refund_amount: money(t.refund_minor),
+  net_amount: money(t.net_minor)
+});
+
+function merchantParam(value, cfg) {
+  if (value === undefined || value === null || value === '') return cfg.merchant_id;
+  return typeof value === 'string' && value.trim() && value.length <= 40 ? value.trim() : null;
+}
+
+// What would settle if the merchant's batch were closed now
+app.get('/api/batches/open', async (req, res) => {
+  const merchantId = merchantParam(req.query.merchant_id, terminalConfig.get());
+  if (merchantId === null) return res.status(400).json({ error: 'merchant_id must be a non-empty string (max 40)' });
+  try {
+    const { items, held } = await pendingSettlement(merchantId);
+    const totals = settlementTotals(items);
+    res.json({
+      merchant_id: merchantId,
+      status: 'OPEN',
+      item_count: items.length,
+      currency_totals: totals.by_currency.map(totalsOut),
+      totals: totals.by_brand.map(totalsOut),
+      held,
+      items: items.map((it) => ({ item_type: it.item_type, transaction_id: it.transaction_id, card_brand: it.card_brand, currency: it.currency, amount: money(it.amount_minor) }))
+    });
+  } catch (e) {
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
+app.post('/api/batches/close', (req, res) => {
+  const cfg = terminalConfig.get();
+  const merchantId = merchantParam((req.body || {}).merchant_id, cfg);
+  if (merchantId === null) return res.status(400).json({ error: 'merchant_id must be a non-empty string (max 40)' });
+
+  lockedAsync(res, async (reply) => {
+    const { items, held } = await pendingSettlement(merchantId);
+    if (items.length === 0) return reply(422, { error: 'Nothing to settle', merchant_id: merchantId, held });
+
+    const totals = settlementTotals(items);
+    const last = await dbGet('SELECT MAX(batch_no) AS n FROM batches WHERE merchant_id = ?', [merchantId]);
+    const batchNo = (last && last.n ? last.n : 0) + 1;
+    const batchId = uuidv4();
+    const closedAt = new Date().toISOString();
+    const terminalId = cfg.terminal_id;
+
+    // 0500/0510 per currency: sales are debits, refunds credits; in balance -> DE39 00
+    const reconciliation = totals.by_currency.map((t) => {
+      const request = buildReconciliation({
+        terminalId, merchantId, currencyNumeric: currencyNumeric(t.currency),
+        debitsCount: t.sale_count, debitsMinor: t.sale_minor, creditsCount: t.refund_count, creditsMinor: t.refund_minor,
+        now: simNow()
+      });
+      return { currency: t.currency, request, response: buildReconciliationResponse(request, '00') };
+    });
+
+    const batchRow = { id: batchId, merchant_id: merchantId, terminal_id: terminalId, batch_no: batchNo, closed_at: closedAt };
+    const file = buildClearingFile(batchRow, items, totals.by_currency);
+
+    const summary = {
+      batch_id: batchId,
+      batch_no: batchNo,
+      merchant_id: merchantId,
+      terminal_id: terminalId,
+      status: 'CLOSED',
+      closed_at: closedAt,
+      item_count: items.length,
+      currency_totals: totals.by_currency.map(totalsOut),
+      totals: totals.by_brand.map(totalsOut),
+      held,
+      reconciliation,
+      clearing_file: {
+        file_id: file.file_id,
+        record_count: file.record_count,
+        hash_total: money(file.hash_total_minor),
+        url: `/api/batches/${batchId}/clearing-file`
+      }
+    };
+
+    // No BEGIN/COMMIT: the connection is shared with unlocked handlers (/process), which a
+    // transaction would sweep in. Items go first in multi-row statements; the UNIQUE key makes
+    // a second close of the same items fail rather than settle twice.
+    for (let i = 0; i < items.length; i += 100) {
+      const chunk = items.slice(i, i + 100);
+      await dbRun(`INSERT INTO batch_items (batch_id, item_type, ref_id, transaction_id, card_brand, currency, amount_minor, item_time) VALUES ${chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?)').join(', ')}`,
+        chunk.flatMap((it) => [batchId, it.item_type, it.ref_id, it.transaction_id, it.card_brand, it.currency, it.amount_minor, it.item_time]));
+    }
+    await dbRun('INSERT INTO batches (id, merchant_id, terminal_id, batch_no, status, closed_at, summary, clearing_file) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [batchId, merchantId, terminalId, batchNo, 'CLOSED', closedAt, JSON.stringify(summary), file.content]);
+    reply(201, summary);
+  });
+});
+
+app.get('/api/batches', async (req, res) => {
+  const merchantId = req.query.merchant_id;
+  try {
+    const rows = merchantId === undefined
+      ? await dbAll('SELECT summary FROM batches ORDER BY closed_at DESC', [])
+      : await dbAll('SELECT summary FROM batches WHERE merchant_id = ? ORDER BY batch_no DESC', [String(merchantId)]);
+    res.json({
+      batches: rows.map((r) => {
+        const b = JSON.parse(r.summary);
+        return { batch_id: b.batch_id, batch_no: b.batch_no, merchant_id: b.merchant_id, terminal_id: b.terminal_id,
+          status: b.status, closed_at: b.closed_at, item_count: b.item_count, currency_totals: b.currency_totals };
+      })
+    });
+  } catch (e) {
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
+app.get('/api/batches/:id', async (req, res) => {
+  try {
+    const row = await dbGet('SELECT summary FROM batches WHERE id = ?', [req.params.id]);
+    if (!row) return res.status(404).json({ error: 'Batch not found' });
+    const items = await dbAll('SELECT item_type, ref_id, transaction_id, card_brand, currency, amount_minor, item_time FROM batch_items WHERE batch_id = ? ORDER BY item_time, ref_id', [req.params.id]);
+    res.json({ ...JSON.parse(row.summary), items: items.map((i) => ({ ...i, amount: money(i.amount_minor) })) });
+  } catch (e) {
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
+app.get('/api/batches/:id/clearing-file', async (req, res) => {
+  try {
+    const row = await dbGet('SELECT summary, clearing_file FROM batches WHERE id = ?', [req.params.id]);
+    if (!row) return res.status(404).json({ error: 'Batch not found' });
+    const b = JSON.parse(row.summary);
+    res.set('Content-Type', 'text/plain; charset=utf-8');
+    res.set('Content-Disposition', `attachment; filename="${b.clearing_file.file_id}.txt"`);
+    res.send(row.clearing_file);
+  } catch (e) {
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
 // Reset database
 app.post('/api/admin/reset', (req, res) => {
   terminalConfig.reset();
   db.run('DELETE FROM apdu_traces');
   db.run('DELETE FROM card_blocks');
+  db.run('DELETE FROM batch_items');
+  db.run('DELETE FROM batches');
   db.run('DELETE FROM pan_tokens');
   db.run('DELETE FROM order_tenders');
   db.run('DELETE FROM orders');
@@ -1537,6 +1807,12 @@ initializeDatabase().then(() => {
   console.log('  POST /api/cards/blocks                - Block a card {transaction_id | card_number, reason}: next auth declines 59');
   console.log('  POST /api/cards/blocks/:id/release    - Release a card block');
   console.log('  GET  /api/cards/blocks                - Card blocks (masked; ?active=true|false)\n');
+  console.log('📦 BATCH SETTLEMENT:');
+  console.log('  GET  /api/batches/open?merchant_id=   - What would settle now (totals, held tabs/tenders)');
+  console.log('  POST /api/batches/close               - Close the batch {merchant_id?}: totals, 0500/0510, clearing file');
+  console.log('  GET  /api/batches[?merchant_id=]      - Closed batches');
+  console.log('  GET  /api/batches/:id                 - Batch with items');
+  console.log('  GET  /api/batches/:id/clearing-file   - Clearing file (POSSIM-CLR v1, fixed width)\n');
   console.log('🧰 SUPPORT TOOLS:');
   console.log('  GET  /api/faults                      - Fault catalogue (opt-in "fault" on /process)');
   console.log('  POST /api/tools/emv-decode            - Decode TVR/TSI/CVM/CID/SW/TLV/DE55/APDU log');

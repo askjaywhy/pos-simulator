@@ -36,6 +36,10 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
                         pan_tokens     transaction_id, token (HMAC-SHA256 of the PAN, PAN_TOKEN_KEY)
                         card_blocks    id, token, card_masked, card_brand, reason, source, active,
                                        created_at, released_at, released_by (one active per token)
+                        batches        id, merchant_id, terminal_id, batch_no, status CLOSED, closed_at,
+                                       summary (totals, 0500/0510, file meta), clearing_file
+                        batch_items    batch_id, item_type (sale | refund), ref_id, transaction_id,
+                                       amount_minor, currency  UNIQUE(item_type, ref_id)
                         PREPAID_CARDS  (constant) 4000000000000606 balance 25.00, for partial approvals
 
   Launcher: START_POS_SIMULATOR.bat -> Start-POS-Simulator.ps1 -> 3 windows
@@ -72,8 +76,12 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
   POST /cards/blocks                   {transaction_id | card_number, reason, source?} -> 201; 409 active
   POST /cards/blocks/:id/release       {released_by?} -> 200; 409 released; 404 unknown
   GET  /cards/blocks?active=           masked cards only (no PAN, no token)
+  GET  /batches/open?merchant_id=      pending settlement: totals, items, held tabs / unpaid-order tenders
+  POST /batches/close                  {merchant_id?} -> 201 CLOSED (totals, 0500/0510, clearing file); 422 empty
+  GET  /batches, /batches/:id          closed batches; one with its items
+  GET  /batches/:id/clearing-file      text/plain POSSIM-CLR v1
   POST /admin/reset                    clears transactions, refunds, reversals, captures, orders,
-                                       card blocks, PAN tokens
+                                       card blocks, PAN tokens, batches
 
 =====================================================================================
 3. AUTHORIZATION FLOW  (POST /transactions/process)
@@ -103,7 +111,9 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
 
   hex_message = MTI + primary bitmap (16 hex) + each field's ASCII as hex, in field order.
   Simplified: no LLVAR prefixes or binary packing (the lab SOAP service has a real ASCII packer).
-  Primary bitmap only, DE2-DE64. Bit 1 (secondary bitmap) never set.                 DEF-008
+  Primary bitmap for DE2-DE64.                                                        DEF-008
+  Secondary bitmap only when a DE65-128 field is set (0500/0510): bit 1 + 16 more hex;
+  every other message keeps its primary-only bitmap and keys.
   DE2 everywhere outside the message object = first 6 / last 4 (411111******1111).    DEF-003
 
   0100 authorization request   bitmap 7038000002C08200
@@ -125,6 +135,12 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
   0230 response   echoes DE2 3 4 11 12 13 37 38 41 49, DE39 00. Bitmap 703800000E808000
     DE54 = 00 + 44 (gratuity, simulator convention) + DE49 + C + tip n12.
     DE37 = first 12 alphanumerics of the original transaction id, uppercase.
+
+  0500 reconciliation (one per currency at batch close)   bitmap 803A000000C04000 + 0050050080000000
+    DE11 STAN  DE12/13 local time/date  DE15 settlement date  DE41 TID  DE42 MID  DE50 currency
+    DE74 credits number (refunds)  DE76 debits number (sales)  DE86 / DE88 credit / debit amounts n16
+    DE97 net x+n16 (C = due to the merchant, D = owed by it)
+  0510 response   echoes the 0500 + DE39 00   bitmap 803A000002C04000 + same secondary
 
 =====================================================================================
 5. EMV (DE55)
@@ -173,7 +189,11 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
             (suspected fraud)" -> expiry 54 -> prepaid -> approve. No DE38, 8A 3539, AAC; default
             response keys. The lab risk service pushes blocks/releases (lab/risk/issuer.js) and
             records issuer_sync / issuer_release; BLOCKED_CARD_ACTIVITY remains the detective control.
-  Capture, tenders and order voids share the same lock.
+  Batch close (per merchant): settles APPROVED sales (DE39 00/10, approved amount), CAPTURED tabs
+            (captured total) and refunds (credits); holds AUTHORIZED tabs and tenders of unpaid
+            orders; never declines, REVERSED, TERMINATED or fault statuses. Reversal of a settled
+            sale: 422 "settled; refund it instead". Clearing file POSSIM-CLR v1 (backend/clearing-file.js).
+  Capture, tenders, order voids and batch closes share the same lock.
   Both run through one in-process lock, so concurrent requests can't both pass the checks.
 
 =====================================================================================

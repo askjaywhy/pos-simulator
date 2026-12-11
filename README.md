@@ -8,8 +8,8 @@ The [`lab/`](lab/) folder turns the simulator into an end-to-end payments QA env
 
 | Area | What it does | Tests |
 |---|---|---|
-| **Event pipeline** | Transactions stream through **Kafka** (keyed by card) to separate **Postgres** and **Splunk** consumer groups, with at-least-once, idempotent delivery | Source-to-target reconciliation (`verify`): 33 checks across sale, refund, reversal, pre-auth capture and partial approval; crash-recovery test with no loss or duplicates |
-| **Fraud & chargebacks** | Rules engine (velocity, high amount, lost/stolen auto-block, approvals on blocked cards), card blocks pushed to the authorization host (a blocked card declines 59), analyst review, and the full dispute lifecycle through arbitration with Visa / Mastercard / Amex / Discover reason codes | `fraud-scenarios`: 39 checks + 14 unit tests |
+| **Event pipeline** | Transactions stream through **Kafka** (keyed by card) to separate **Postgres** and **Splunk** consumer groups, with at-least-once, idempotent delivery | Source-to-target reconciliation (`verify`): 41 checks across sale, refund, reversal, pre-auth capture, partial approval and batch settlement (host batch ↔ Postgres ↔ clearing file); crash-recovery test with no loss or duplicates |
+| **Fraud & chargebacks** | Rules engine (velocity, high amount, lost/stolen auto-block, approvals on blocked cards), card blocks pushed to the authorization host (a blocked card declines 59), analyst review, and the full dispute lifecycle through arbitration with Visa / Mastercard / Amex / Discover reason codes | `fraud-scenarios`: 44 checks + 18 unit tests |
 | **Java test suite** | **REST Assured** API and JSON Schema contract tests, **Cucumber** BDD chargeback scenarios, **Selenium** Page Object UI tests verified against the API, plus SOAP service tests | 108 tests, all passing |
 | **Monitoring** | Splunk dashboards for approval rate, declines by DE39, fraud alerts, rule precision and chargeback outcomes | SQL data-quality checks |
 
@@ -47,6 +47,7 @@ Full guide: [`lab/README.md`](lab/README.md) · Java suite: [`lab/java-tests/REA
 - ✅ **Restaurant pre-auth + tip** - Opt-in `capture_mode: "preauth"` opens a tab (AUTHORIZED); `POST /:id/capture` adds the tip (0220/0230, DE54) within a 20% tolerance; void before capture, refund after
 - ✅ **Split tender + partial approval** - `POST /api/orders` opens a check; pay it with several cards and/or cash (`/orders/:id/tenders`), with change due on cash; opt-in `partial_auth` approves a prepaid card for its balance (DE39 10) and the rest goes on another tender; void an unpaid order (0400 per card tender)
 - ✅ **Card blocks (issuer card status)** - `POST /api/cards/blocks` by transaction id or PAN; the next authorization on that card declines DE39 `59`. The card is recognised by a PAN token (HMAC), never a stored PAN. The lab's risk service pushes its blocks here
+- ✅ **Batch settlement** - End-of-day close per merchant: frozen totals by currency and brand, an 0500/0510 reconciliation with a secondary bitmap (DE74–97), and a fixed-width clearing file with trailers and a hash total; settled sales can only be refunded
 - ✅ **RESTful API** - Transaction processing, history, refunds, EMV and ISO 8583 inspection
 - ✅ **APDU trace + decoder** - Every transaction gets a contact EMV kernel trace (C-APDU / R-APDU, status words, TVR/TSI/CVM/CID explained, logcat-style log); `tools/emv-decode.js` decodes TVR, TSI, CVM, CID, SW, TLV, DE55 and raw APDU logs
 - ✅ **Fault injection** - Opt-in `fault` on `/process`: app not found (6A82), PIN try limit (6983), malformed DE55, host timeout with timeout reversal, issuer 91/96, issuer authentication failure (6300), card removed before 2nd GENERATE AC. Each maps to an SDK-style error code (`ERR_*`)
@@ -124,7 +125,7 @@ pos-simulator/
 ## 🏗️ Architecture
 
 ### Backend (Node.js + Express)
-- **server.js** - RESTful API with 30 endpoints
+- **server.js** - RESTful API with 35 endpoints
 - **emv-iso8583.js** - Core payment processing module
   - `EMVTags` class - 28-tag dictionary with TLV encode/decode
   - `ISO8583Message` class - Builds ISO 8583 messages with hex output
@@ -231,7 +232,7 @@ GET /api/transactions/{id}/capture    # stored 0220/0230; 404 before capture
 - **DE54** = account type `00` + amount type `44` + currency (DE49) + `C` + tip n12. Amount type `44`
   is a simulator convention for the gratuity; real networks define their own codes.
 - Not modelled: scheme-specific pre-auth / estimated-amount indicators, incremental auths, tip
-  re-adjust after capture, void after capture (needs batch close).
+  re-adjust after capture, void after capture.
 - Status flow: `AUTHORIZED` → `CAPTURED` (capture) or `REVERSED` (void). Refund: `CAPTURED` only (not
   `AUTHORIZED`). The stored status stays `CAPTURED` after refunds, as `APPROVED` does for sales.
 
@@ -302,6 +303,42 @@ GET  /api/cards/blocks?active=true   # masked cards only
 - In the lab, the risk service pushes every block (analyst, SOAP `BlockCard`, lost/stolen auto-block) and
   release here and records `issuer_sync` / `issuer_release` on its own block. BLOCKED_CARD_ACTIVITY stays
   as the detective control for a sync that failed.
+
+### Batch Settlement (end-of-day close)
+```bash
+GET  /api/batches/open?merchant_id=M     # what would settle now: totals, items, held tabs / tenders
+POST /api/batches/close  { "merchant_id": "M" }   # merchant_id optional (default: terminal profile's)
+# 201: { batch_id, batch_no, status CLOSED, item_count, currency_totals, totals (per brand), held,
+#        reconciliation: [{ currency, request (0500), response (0510) }], clearing_file: { file_id, record_count, hash_total, url } }
+# 422 Nothing to settle
+GET  /api/batches[?merchant_id=M]        # closed batches
+GET  /api/batches/{id}                   # batch with its items
+GET  /api/batches/{id}/clearing-file     # text/plain, POSSIM-CLR v1
+```
+
+| Settles (debit) | Settles (credit) | Held back | Never settles |
+|---|---|---|---|
+| `APPROVED` sales (DE39 00 or 10, at the approved amount); `CAPTURED` tabs (base + tip) | Every refund, in the batch open when it was made | `AUTHORIZED` tabs (until captured); card tenders of unpaid orders (until PAID) | Declines, `REVERSED`, `TERMINATED`, fault statuses, cash |
+
+- **One batch per merchant**, numbered 1, 2, 3…; items are assigned only at close, so authorization
+  never changes. `batch_items` has a unique key per item: nothing settles twice. Closes take the same
+  lock as refunds, reversals, captures and tenders.
+- **After a close:** reversing a settled sale → 422 `Transaction is settled (batch N); refund it instead`.
+  A refund of it works and settles in the next batch as a credit.
+- **0500 / 0510 per currency** (first messages with a **secondary bitmap**): DE11, 12, 13, 15 (settlement
+  date), 41, 42, 50 (settlement currency), 74 / 86 credits (refunds) count / amount, 76 / 88 debits (sales)
+  count / amount, 97 net (`C` = due to the merchant, `D` = owed by it). USD example: bitmap
+  `803A000000C04000`, secondary `0050050080000000`. The 0510 echoes it with DE39 `00`. Every older message
+  keeps its primary-only bitmap.
+- **Clearing file** `POSSIM-CLR v1`, 120-character records: `H` header, `D` detail per item (DE2 truncated
+  6/4, brand, currency, amount, D/C, auth code, DE37 retrieval ref, UTC time), `T` trailer per currency,
+  `F` file trailer (record count, hash total). Real clearing records carry the full PAN; the simulator
+  never stores it. Parser: `backend/clearing-file.js`.
+- **Don't close `MERCHANT01` during a test run**: it settles every suite's sales, and their reversals then
+  get 422. The specs, Newman and `verify` each close a merchant id of their own. `POST /api/admin/reset`
+  clears batches.
+- Not modelled: host-initiated cutover, batch upload (0320), out-of-balance handling (DE39 95), interchange
+  and fees, funding.
 
 ### APDU Trace
 ```bash
@@ -434,6 +471,13 @@ GET  /api/field55/inspect?scheme=visa        # Sample DE55 / ISO message, no tra
 POST /api/cards/blocks                       # Block a card {transaction_id | card_number, reason}: next auth declines 59
 POST /api/cards/blocks/:id/release           # Release a block
 GET  /api/cards/blocks                       # Blocks (masked cards; ?active=true|false)
+
+# Batch settlement
+GET  /api/batches/open?merchant_id=          # What would settle now
+POST /api/batches/close                      # Close the batch {merchant_id?}: totals, 0500/0510, clearing file
+GET  /api/batches                            # Closed batches (?merchant_id=)
+GET  /api/batches/:id                        # Batch with items
+GET  /api/batches/:id/clearing-file          # Clearing file (POSSIM-CLR v1)
 
 # Support tools
 GET  /api/faults                             # Fault catalogue (opt-in "fault" on /process)
