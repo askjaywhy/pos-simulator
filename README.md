@@ -40,9 +40,10 @@ Full guide: [`lab/README.md`](lab/README.md) · Java suite: [`lab/java-tests/REA
 ## 📋 Quick Features
 
 - ✅ **EMV TLV** - 28-tag dictionary; 18 tags plus 8A emitted in DE55, including everything commonly required for an online auth (82, 9F02, 9F03, 9F27, 9F36); TVR/TSI match the APDU trace at 1st GENERATE AC (simulated values, no real cryptogram)
-- ✅ **ISO 8583** - 0100 request and 0110 response, 0200 refund, 0400 reversal, 0220/0230 pre-auth completion, plus a 26-field reference dictionary
-- ✅ **Test Cards** - 4 approval brands and 4 decline codes (05, 41, 51, 54)
+- ✅ **ISO 8583** - 0100 request and 0110 response (incl. partial approval, DE39 10), 0200 refund, 0400 reversal, 0220/0230 pre-auth completion, plus a 26-field reference dictionary
+- ✅ **Test Cards** - 4 approval brands, 4 decline codes (05, 41, 51, 54) and a prepaid card for partial approvals (10)
 - ✅ **Restaurant pre-auth + tip** - Opt-in `capture_mode: "preauth"` opens a tab (AUTHORIZED); `POST /:id/capture` adds the tip (0220/0230, DE54) within a 20% tolerance; void before capture, refund after
+- ✅ **Split tender + partial approval** - `POST /api/orders` opens a check; pay it with several cards and/or cash (`/orders/:id/tenders`), with change due on cash; opt-in `partial_auth` approves a prepaid card for its balance (DE39 10) and the rest goes on another tender; void an unpaid order (0400 per card tender)
 - ✅ **RESTful API** - Transaction processing, history, refunds, EMV and ISO 8583 inspection
 - ✅ **APDU trace + decoder** - Every transaction gets a contact EMV kernel trace (C-APDU / R-APDU, status words, TVR/TSI/CVM/CID explained, logcat-style log); `tools/emv-decode.js` decodes TVR, TSI, CVM, CID, SW, TLV, DE55 and raw APDU logs
 - ✅ **Fault injection** - Opt-in `fault` on `/process`: app not found (6A82), PIN try limit (6983), malformed DE55, host timeout with timeout reversal, issuer 91/96, issuer authentication failure (6300), card removed before 2nd GENERATE AC. Each maps to an SDK-style error code (`ERR_*`)
@@ -231,6 +232,54 @@ GET /api/transactions/{id}/capture    # stored 0220/0230; 404 before capture
 - Status flow: `AUTHORIZED` → `CAPTURED` (capture) or `REVERSED` (void). Refund: `CAPTURED` only (not
   `AUTHORIZED`). The stored status stays `CAPTURED` after refunds, as `APPROVED` does for sales.
 
+### Partial Approval (opt-in)
+```bash
+POST /api/transactions/process  { "card_number": "4000000000000606", ..., "amount": 40.00, "partial_auth": true }
+# 200: status APPROVED, response_code "10", amount 25.00 (approved), plus
+#      partial_auth, requested_amount, approved_amount, balance_remaining
+# Without partial_auth (or false): DECLINED 51 Insufficient Funds. partial_auth must be a boolean (400);
+# not supported with capture_mode preauth (400).
+```
+
+- Prepaid test card `4000 0000 0000 0606` has a fixed available balance of **25.00** (stateless: every
+  transaction sees 25.00). It isn't in `GET /api/test-cards` (that list is pinned at six cards).
+- 0100 DE4 = requested amount (DE55 `9F02` too). 0110 DE4 = **approved amount**, DE38, DE39 `10`,
+  tag `8A` `3130`. The card accepts it (TC at 2nd GENERATE AC).
+- Stored and listed at the approved amount, so refunds are capped at it and a reversal's 0400 carries it.
+- Not modelled: the scheme field that flags terminal partial-approval support, and an original-amount
+  DE54 in the 0110.
+
+### Split Tender (orders)
+```bash
+POST /api/orders                 { "total_amount": 100.00, "currency": "USD" }       # 201 OPEN
+POST /api/orders/{id}/tenders    { "tender_type": "card", "card_number": ..., "exp_date": ..., "cvv": ...,
+                                   "amount": 60.00, "partial_auth": true, "entry_mode": ..., "fault": ... }
+POST /api/orders/{id}/tenders    { "tender_type": "cash", "amount": 20.00 }
+# 201: { tender, order, transaction (card: the full /process response) }
+GET  /api/orders/{id}            # order, tenders, paid_amount, balance_due, change_due, refunded_amount
+POST /api/orders/{id}/void       # 200: { order (VOIDED), reversals: [{ tender_id, transaction_id, iso8583 (0400) }] }
+```
+
+| Rule | Result |
+|---|---|
+| Card tender over the balance due | 422 `Tender exceeds balance due` (nothing sent to the host) |
+| Declined / TERMINATED / reversed-by-fault card tender | recorded, pays nothing |
+| Partial approval | pays the approved amount; the rest stays due |
+| Cash over the balance | `change_due`; the order is PAID |
+| Tender on a PAID order | 409; on a VOIDED order 422 |
+| `capture_mode` other than sale, other currency | 400 |
+| Void OPEN / PARTIALLY_PAID | 0400 for each approved card tender (its approved amount), cash `RETURNED`, order `VOIDED` |
+| Void PAID | 422 `Order is paid; refund the tenders instead`; void twice 409 |
+| Reverse / refund a tender of an unpaid order directly | 422 `Tender belongs to order …; void the order` |
+| Tender of a PAID order | refund per card (existing refund endpoint); reversal 422 |
+
+- Status flow: `OPEN` → `PARTIALLY_PAID` → `PAID`, or `VOIDED` before PAID.
+- Card tenders are ordinary transactions (`description` `Order <id> tender <n>`), so they appear in
+  `/history`, the APDU trace and the device log. Cash never creates a transaction or ISO message.
+- Tenders, voids, refunds, reversals and captures share one lock, so concurrent tenders can't overpay.
+- Not modelled: splitting pre-auth tabs (tip per card), splitting by seat or item, gift-card balance
+  inquiry.
+
 ### APDU Trace
 ```bash
 GET /api/transactions/{id}/apdu-trace
@@ -380,6 +429,7 @@ POST /api/admin/reset                        # Reset database
 | 4000 0000 0000 9987 | ✗ Declined | Lost Card |
 | 4000 0000 0000 0010 | ✗ Declined | Expired Card |
 | 5105 1051 0510 5100 | ✗ Declined | Generic Decline |
+| 4000 0000 0000 0606 | ◐ Partial | Prepaid, balance 25.00: over it, 51, or DE39 10 with `partial_auth` (not in `/test-cards`) |
 
 ## 🧪 Running Tests
 

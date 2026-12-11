@@ -7,6 +7,8 @@
 //      must refuse a chargeback on it (lab test D2, now expected to pass).
 //   C. Pre-auth tab: authorize, capture with a tip; Postgres keeps the authorized amount and
 //      adds the captured total and tip.
+//   D. Partial approval: prepaid card (balance 25.00) asked for 40.00 with partial_auth; both
+//      targets must show APPROVED with DE39 10 at the approved amount (25.00).
 //
 // Each scenario waits until the first version is in Postgres before changing the
 // transaction, so versions are deterministic (seq 1, then seq 2).
@@ -178,11 +180,24 @@ async function scenarioPreauth() {
   check('splunk', 'tab: captured_amount (latest)', '46.00', money(sp.value.latest.captured_amount));
 }
 
+async function scenarioPartial() {
+  const tx = await sale('40.00', { card_number: '4000000000000606', partial_auth: true });
+  const id = tx.transaction_id;
+  console.log(`\nD. Partial approval ${id}  requested $40.00  ${tx.status} ${tx.response_code}  approved $${tx.approved_amount}`);
+  const pg = await pgWhen(id, 'partial approval', () => true);
+  check('postgres', 'partial: response_code', '10', pg.value.response_code);
+  check('postgres', 'partial: response_text', 'Partial Approval', pg.value.response_text);
+  check('postgres', 'partial: amount (approved)', '25.00', money(pg.value.amount));
+  const sp = await splunkWhen(id, 'partial approval', () => true);
+  check('splunk', 'partial: response_code', '10', sp.value.latest.response_code);
+}
+
 async function main() {
-  console.log('verify v4 (sale, refund, reversal, pre-auth capture; Splunk parses _raw, latest by seq)');
+  console.log('verify v5 (sale, refund, reversal, pre-auth capture, partial approval; Splunk parses _raw, latest by seq)');
   await scenarioSale();
   await scenarioReversal();
   await scenarioPreauth();
+  await scenarioPartial();
 
   console.log('');
   console.table(results);

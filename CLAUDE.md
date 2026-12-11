@@ -35,6 +35,13 @@ page-object UI test layer for this simulator. These rules bind all of them.
   The message `Only APPROVED transactions can be refunded` is pinned by `refunds.spec.js` and
   `SimulatorApiTest`: keep it for every status other than AUTHORIZED/CAPTURED. The default sale
   response must not gain keys (`apdu-trace.spec.js` `DEFAULT_KEYS`).
+- **Partial approval + split tender:** opt-in `partial_auth: true` on `/process`; prepaid
+  `4000000000000606` (balance 25.00, `PREPAID_CARDS`) → `APPROVED`, DE39 `10`, 0110 DE4 = approved
+  amount, stored amount = approved. Orders: `POST /api/orders`, `/orders/:id/tenders` (card | cash),
+  `GET /orders/:id`, `/orders/:id/void`. Card tenders call `processPayment()` (the `/process` handler
+  body), so any change there affects both. Specs: `partial-approval.spec.js` (13),
+  `split-tender.spec.js` (19). Keep the prepaid card **out of** `TEST_CARDS`
+  (`SimulatorApiTest.testCards` pins six; the UI dropdown and its screenshot read that list).
 
 ## Test cards (from `backend/server.js` TEST_CARDS and the UI dropdown)
 | Card (mask in output) | Brand | Expected |
@@ -45,6 +52,7 @@ page-object UI test layer for this simulator. These rules bind all of them.
 | •••• 1117 | Discover | APPROVED, 00 |
 | •••• 0002 | Visa | DECLINED, 51 Insufficient Funds |
 | •••• 9987 | Visa | DECLINED, 41 Lost Card |
+| •••• 0606 | Visa prepaid (not in TEST_CARDS) | ≤ 25.00 APPROVED 00; over: DECLINED 51, or APPROVED 10 at 25.00 with `partial_auth` |
 
 Never invent card numbers. Never print a full PAN in logs, plans or test names — mask to last 4.
 

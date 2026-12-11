@@ -54,6 +54,18 @@
     {
       "key": "voidId",
       "value": ""
+    },
+    {
+      "key": "orderId",
+      "value": ""
+    },
+    {
+      "key": "tenderTxnId",
+      "value": ""
+    },
+    {
+      "key": "voidOrderId",
+      "value": ""
     }
   ],
   "item": [
@@ -2484,6 +2496,566 @@
                 "exec": [
                   "pm.test('HTTP 400', () => pm.response.to.have.status(400));",
                   "pm.test('names capture_mode', () => pm.expect(pm.response.json().error).to.include('Unsupported capture_mode'));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "5 Split tender + partial approval",
+      "description": "Runs once per Newman run. Prepaid card 4000000000000606 (balance 25.00): 51 without partial_auth, DE39 10 with it. A $100 order paid by a partial approval, a decline, a card and cash with change; a second order voided (0400 per approved card tender).",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.info.iteration > 0) { pm.execution.skipRequest(); }"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "Prepaid $40 without partial_auth -> 51",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"card_number\": \"4000000000000606\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": 40 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200, DECLINED 51', () => { pm.response.to.have.status(200); pm.expect(b.status).to.eql('DECLINED'); pm.expect(b.response_code).to.eql('51'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Prepaid $40 partial_auth -> approved 25.00 (DE39 10)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"card_number\": \"4000000000000606\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": 40, \"partial_auth\": true }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200, APPROVED, DE39 10', () => { pm.response.to.have.status(200); pm.expect(b.status).to.eql('APPROVED'); pm.expect(b.response_code).to.eql('10'); });",
+                  "pm.test('requested 40, approved 25, remaining 15', () => { pm.expect(b.requested_amount).to.eql(40); pm.expect(b.approved_amount).to.eql(25); pm.expect(b.balance_remaining).to.eql(15); });",
+                  "pm.test('0100 DE4 requested, 0110 DE4 approved', () => { pm.expect(b.iso8583.fields['4'].value).to.eql('000000004000'); pm.expect(b.iso8583_response.fields['4'].value).to.eql('000000002500'); pm.expect(b.iso8583_response.fields['39'].value).to.eql('10'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Open order $100",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/orders",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "orders"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"total_amount\": 100 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 201, OPEN, balance 100', () => { pm.response.to.have.status(201); pm.expect(b.status).to.eql('OPEN'); pm.expect(b.balance_due).to.eql(100); });",
+                  "pm.collectionVariables.set('orderId', b.order_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Tender: prepaid $100 partial -> pays 25",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/orders/{{orderId}}/tenders",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "orders",
+                "{{orderId}}",
+                "tenders"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"tender_type\": \"card\", \"card_number\": \"4000000000000606\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": 100, \"partial_auth\": true }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 201, approved 25 (DE39 10)', () => { pm.response.to.have.status(201); pm.expect(b.tender.approved_amount).to.eql(25); pm.expect(b.tender.response_code).to.eql('10'); });",
+                  "pm.test('PARTIALLY_PAID, due 75', () => { pm.expect(b.order.status).to.eql('PARTIALLY_PAID'); pm.expect(b.order.balance_due).to.eql(75); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Tender: NSF card $75 -> declined, balance unchanged",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/orders/{{orderId}}/tenders",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "orders",
+                "{{orderId}}",
+                "tenders"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"tender_type\": \"card\", \"card_number\": \"4000000000000002\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": 75 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 201, DECLINED 51', () => { pm.response.to.have.status(201); pm.expect(b.tender.status).to.eql('DECLINED'); pm.expect(b.tender.response_code).to.eql('51'); });",
+                  "pm.test('due still 75', () => pm.expect(b.order.balance_due).to.eql(75));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Tender: card over balance -> 422",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/orders/{{orderId}}/tenders",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "orders",
+                "{{orderId}}",
+                "tenders"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"tender_type\": \"card\", \"card_number\": \"4111111111111111\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": 80 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 422, balance 75', () => { pm.response.to.have.status(422); pm.expect(pm.response.json().balance_due).to.eql(75); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Tender: Visa $60",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/orders/{{orderId}}/tenders",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "orders",
+                "{{orderId}}",
+                "tenders"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"tender_type\": \"card\", \"card_number\": \"4111111111111111\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": 60 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 201, due 15', () => { pm.response.to.have.status(201); pm.expect(b.order.balance_due).to.eql(15); });",
+                  "pm.test('0100 DE4 000000006000', () => pm.expect(b.transaction.iso8583.fields['4'].value).to.eql('000000006000'));",
+                  "pm.collectionVariables.set('tenderTxnId', b.transaction.transaction_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reverse a tender directly -> 422",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{tenderTxnId}}/reversal",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{tenderTxnId}}",
+                "reversal"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 422, void the order', () => { pm.response.to.have.status(422); pm.expect(pm.response.json().error).to.include('void the order'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Tender: cash $20 -> PAID, change 5",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/orders/{{orderId}}/tenders",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "orders",
+                "{{orderId}}",
+                "tenders"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"tender_type\": \"cash\", \"amount\": 20 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 201, PAID, change 5', () => { pm.response.to.have.status(201); pm.expect(b.order.status).to.eql('PAID'); pm.expect(b.tender.change_due).to.eql(5); pm.expect(b.order.paid_amount).to.eql(100); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Void a PAID order -> 422",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/orders/{{orderId}}/void",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "orders",
+                "{{orderId}}",
+                "void"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 422, refund instead', () => { pm.response.to.have.status(422); pm.expect(pm.response.json().error).to.include('refund the tenders'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Open order $50 to void",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/orders",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "orders"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"total_amount\": 50 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 201', () => pm.response.to.have.status(201));",
+                  "pm.collectionVariables.set('voidOrderId', pm.response.json().order_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Tender: Visa $30 on the order to void",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/orders/{{voidOrderId}}/tenders",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "orders",
+                "{{voidOrderId}}",
+                "tenders"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"tender_type\": \"card\", \"card_number\": \"4111111111111111\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": 30 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 201, due 20', () => { pm.response.to.have.status(201); pm.expect(pm.response.json().order.balance_due).to.eql(20); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Void the partly paid order -> 0400",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/orders/{{voidOrderId}}/void",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "orders",
+                "{{voidOrderId}}",
+                "void"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200, VOIDED', () => { pm.response.to.have.status(200); pm.expect(b.order.status).to.eql('VOIDED'); });",
+                  "pm.test('one 0400 for 30.00', () => { pm.expect(b.reversals.length).to.eql(1); pm.expect(b.reversals[0].iso8583.mti).to.eql('0400'); pm.expect(b.reversals[0].iso8583.fields['4'].value).to.eql('000000003000'); });"
                 ]
               }
             }

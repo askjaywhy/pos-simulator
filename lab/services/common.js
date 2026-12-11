@@ -5,6 +5,7 @@ const RESPONSE_TEXT = {
   '05': 'Do Not Honor',
   '41': 'Lost Card',
   '43': 'Stolen Card',
+  '10': 'Partial Approval',
   '51': 'Insufficient Funds',
   '54': 'Expired Card',
   '59': 'Suspected Fraud',

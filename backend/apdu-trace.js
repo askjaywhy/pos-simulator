@@ -165,6 +165,9 @@ function makeRecorder(now) {
   return { steps, log, entries, logLine, apdu, event };
 }
 
+// Issuer approval codes: 00, and 10 (partial approval: approved for less than requested).
+const isApprovalCode = (code) => code === '00' || code === '10';
+
 // Host leg shared by all interfaces. Returns { hostCode, received, applied }.
 function hostLeg(rec, input, fault, { allowMalformed, extraCodeFault }) {
   let hostCode = input.host.responseCode;
@@ -182,7 +185,7 @@ function hostLeg(rec, input, fault, { allowMalformed, extraCodeFault }) {
     rec.event('HOST', 'No 0110 within 30 s', { note: 'Host timeout' }, 'E', 'HostLink');
     hostCode = null;
   } else {
-    rec.event('HOST', `0110 received: DE39 ${hostCode}`, { mti: '0110', response_code: hostCode }, hostCode === '00' ? 'I' : 'W', 'HostLink');
+    rec.event('HOST', `0110 received: DE39 ${hostCode}`, { mti: '0110', response_code: hostCode }, isApprovalCode(hostCode) ? 'I' : 'W', 'HostLink');
   }
   return { hostCode, received, applied };
 }
@@ -349,7 +352,7 @@ function buildContactTrace(input, cfg) {
   const { hostCode, received } = host;
 
   // 10. Issuer authentication (approvals only)
-  const approved = hostCode === '00';
+  const approved = isApprovalCode(hostCode);
   let cardDeclinedAfterApproval = false;
   if (approved) {
     const arpc = fakeHex('arpc' + input.cryptogram + input.transactionId, 8);
@@ -523,7 +526,7 @@ function buildContactlessTrace(input, cfg) {
   let status;
   let reversalRequired = false;
   if (!received) { status = 'TIMEOUT_REVERSED'; reversalRequired = true; }
-  else status = hostCode === '00' ? 'APPROVED' : 'DECLINED';
+  else status = isApprovalCode(hostCode) ? 'APPROVED' : 'DECLINED';
   if (reversalRequired) event('HOST', '0400 reversal sent', { mti: '0400', note: 'timeout reversal for the unanswered 0100' }, 'W', 'HostLink');
   event('TERMINAL', 'Online result applied; no 2nd GENERATE AC (card already removed)', {});
 
@@ -571,7 +574,7 @@ function buildMagstripeTrace(input, cfg, mode) {
   let status;
   let reversalRequired = false;
   if (!received) { status = 'TIMEOUT_REVERSED'; reversalRequired = true; }
-  else status = hostCode === '00' ? 'APPROVED' : 'DECLINED';
+  else status = isApprovalCode(hostCode) ? 'APPROVED' : 'DECLINED';
   if (reversalRequired) event('HOST', '0400 reversal sent', { mti: '0400', note: 'timeout reversal for the unanswered 0100' }, 'W', 'HostLink');
   logLine(status === 'APPROVED' ? 'I' : 'W', 'EMVKernel', `Transaction result: ${status}`);
 

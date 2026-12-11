@@ -31,6 +31,14 @@ const TIP_TOLERANCE_PCT = (() => {
   return Number.isInteger(v) && v >= 0 && v <= 100 ? v : 20;
 })();
 
+// Prepaid test card with a fixed available balance (stateless: every transaction sees the full
+// balance). Over the balance it declines 51, or, when the request opts in with partial_auth: true,
+// it is approved for the balance with DE39 10 (partial approval). Kept out of TEST_CARDS:
+// SimulatorApiTest pins six published cards and the UI dropdown reads that list.
+const PREPAID_CARDS = {
+  '4000000000000606': { balance_minor: 2500, description: 'Prepaid, available balance 25.00' }
+};
+
 const app = express();
 const PORT = process.env.PORT || 3001;
 
@@ -109,6 +117,41 @@ function initializeDatabase() {
           timestamp TEXT,
           iso8583_message TEXT,
           iso8583_response TEXT
+        )
+      `, (err) => {
+        if (err) reject(err);
+      });
+
+      // Split-tender orders: one check paid by several tenders (cards and/or cash). Card tenders are
+      // ordinary transactions; the link lives only in order_tenders, so transactions rows and
+      // /history keep their shape. Cash never enters transactions (no ISO message).
+      db.run(`
+        CREATE TABLE IF NOT EXISTS orders (
+          id TEXT PRIMARY KEY,
+          total_minor INTEGER NOT NULL,
+          currency TEXT NOT NULL,
+          merchant_id TEXT,
+          description TEXT,
+          status TEXT NOT NULL,
+          created_at TEXT,
+          updated_at TEXT
+        )
+      `, (err) => {
+        if (err) reject(err);
+      });
+      db.run(`
+        CREATE TABLE IF NOT EXISTS order_tenders (
+          id TEXT PRIMARY KEY,
+          order_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          tender_type TEXT NOT NULL,
+          transaction_id TEXT UNIQUE,
+          requested_minor INTEGER NOT NULL,
+          approved_minor INTEGER NOT NULL,
+          change_minor INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL,
+          response_code TEXT,
+          timestamp TEXT
         )
       `, (err) => {
         if (err) reject(err);
@@ -260,10 +303,13 @@ app.get('/api/field55/inspect', (req, res) => {
   });
 });
 
-// Process transaction
-app.post('/api/transactions/process', (req, res) => {
+// Process transaction. The handler body is processPayment(input, res), so split-tender orders
+// (POST /api/orders/:id/tenders) run card tenders through exactly the same path.
+app.post('/api/transactions/process', (req, res) => processPayment(req.body || {}, res));
+
+function processPayment(input, res) {
   const cfg = terminalConfig.get();
-  const { card_number, exp_date, cvv, amount, currency = 'USD', merchant_id: merchantIdIn, description = 'Payment', fault, entry_mode, capture_mode } = req.body;
+  const { card_number, exp_date, cvv, amount, currency = 'USD', merchant_id: merchantIdIn, description = 'Payment', fault, entry_mode, capture_mode, partial_auth } = input;
   // Default merchant comes from the terminal profile (MERCHANT01 unless changed)
   const merchant_id = merchantIdIn === undefined ? cfg.merchant_id : merchantIdIn;
 
@@ -318,6 +364,17 @@ app.post('/api/transactions/process', (req, res) => {
   }
   const preauth = captureModeIn === 'preauth';
 
+  // Opt-in partial approval support (the terminal accepts DE39 10 for less than requested).
+  // Absent/null = today's behavior. Must be a JSON boolean.
+  const partialAuthSupplied = partial_auth !== undefined && partial_auth !== null;
+  if (partialAuthSupplied && typeof partial_auth !== 'boolean') {
+    return res.status(400).json({ error: 'partial_auth must be true or false' });
+  }
+  const partialAuth = partial_auth === true;
+  if (partialAuth && preauth) {
+    return res.status(400).json({ error: 'partial_auth is not supported with capture_mode preauth' });
+  }
+
   const cleanCardNumber = card_number.replace(/\s/g, '');
   const cardBrand = getCardBrand(cleanCardNumber);
   const transactionId = uuidv4();
@@ -343,6 +400,8 @@ app.post('/api/transactions/process', (req, res) => {
       );
 
       let status, responseCode, declineReason, authCode;
+      let partialMinor = null;
+      const requestedMinor = parseAmountMinor(amount);
       const expired = !row && isCardExpired(exp_date);
 
       if (row) {
@@ -356,6 +415,19 @@ app.post('/api/transactions/process', (req, res) => {
         responseCode = '54';
         declineReason = 'Expired Card';
         authCode = null;
+      } else if (PREPAID_CARDS[cleanCardNumber] && requestedMinor > PREPAID_CARDS[cleanCardNumber].balance_minor && !partialAuth) {
+        // Prepaid over its balance, and the terminal doesn't accept partial approvals
+        status = 'DECLINED';
+        responseCode = '51';
+        declineReason = 'Insufficient Funds';
+        authCode = null;
+      } else if (PREPAID_CARDS[cleanCardNumber] && requestedMinor > PREPAID_CARDS[cleanCardNumber].balance_minor) {
+        // Partial approval: approved for the available balance, DE39 10
+        status = 'APPROVED';
+        responseCode = '10';
+        declineReason = null;
+        authCode = 'AUTH' + transactionId.substring(0, 6).toUpperCase();
+        partialMinor = PREPAID_CARDS[cleanCardNumber].balance_minor;
       } else {
         status = 'APPROVED';
         responseCode = '00';
@@ -420,6 +492,13 @@ app.post('/api/transactions/process', (req, res) => {
       // The auth code becomes DE38 in the 0110 response.
       if (responseCode) transaction.setAuthorizationResult(responseCode, authCode);
 
+      // Partial approval: only while the issuer's 10 stands (a fault outcome keeps DE39 10 when it
+      // happened after the approval, e.g. card_removed). The 0110 DE4 and the stored amount are the
+      // approved amount; the 0100 keeps the requested amount.
+      const partial = partialMinor !== null && responseCode === '10';
+      if (partial) transaction.setApprovedAmount(partialMinor);
+      const storedAmount = partial ? partialMinor / 100 : amount;
+
       // malformed_tlv: the packer drops the last 2 bytes of DE55 in the 0100 (emv.tlv_hex stays intact)
       if (faultApplied && faultName === 'malformed_tlv') {
         const de55 = transaction.iso8583Message.fields['55'];
@@ -445,7 +524,7 @@ app.post('/api/transactions/process', (req, res) => {
           maskCardNumber(cleanCardNumber),
           cardBrand,
           exp_date,
-          amount,
+          storedAmount,
           currencyCode,
           merchant_id,
           description,
@@ -489,7 +568,7 @@ app.post('/api/transactions/process', (req, res) => {
                 response_code: responseCode,
                 decline_reason: declineReason,
                 auth_code: authCode,
-                amount: amount,
+                amount: storedAmount,
                 currency: currencyCode,
                 timestamp: timestamp,
                 card_masked: maskCardNumber(cleanCardNumber),
@@ -505,9 +584,15 @@ app.post('/api/transactions/process', (req, res) => {
               // Default path: the response is exactly as before. Requests with a fault, entry_mode or
               // capture_mode preauth, and terminal-ended transactions, get extra keys.
               const sdkError = trace.outcome.sdk_error || null;
-              if (!faultName && !entryMode && !sdkError && !preauth) return res.json(body);
+              if (!faultName && !entryMode && !sdkError && !preauth && !partialAuthSupplied) return res.json(body);
 
               if (entryMode) body.entry_mode = entryMode;
+              if (partialAuthSupplied) {
+                body.partial_auth = partialAuth;
+                body.requested_amount = requestedMinor / 100;
+                body.approved_amount = partial ? partialMinor / 100 : (status === 'APPROVED' ? requestedMinor / 100 : 0);
+                body.balance_remaining = (requestedMinor - (partial ? partialMinor : (status === 'APPROVED' ? requestedMinor : 0))) / 100;
+              }
               if (preauth) {
                 body.capture_mode = 'preauth';
                 body.tip_tolerance_percent = TIP_TOLERANCE_PCT;
@@ -529,7 +614,8 @@ app.post('/api/transactions/process', (req, res) => {
               if (!(faultApplied && trace.outcome.reversal_required)) return res.json(body);
 
               // Terminal-initiated reversal (0400) for an auth the card or host flow did not complete
-              const amountMinor = parseAmountMinor(amount);
+              // (for a partial approval, the amount the issuer actually approved)
+              const amountMinor = partial ? partialMinor : parseAmountMinor(amount);
               const reversalId = uuidv4();
               const revIso = buildFollowUpMessage({
                 mti: '0400',
@@ -551,7 +637,7 @@ app.post('/api/transactions/process', (req, res) => {
       );
     }
   );
-});
+}
 
 // Decline reasons for fault outcomes (by status first, then by response code)
 const FAULT_DECLINE_REASONS = {
@@ -677,6 +763,13 @@ app.post('/api/transactions/:id/refund', (req, res) => {
         return reply(422, { error: 'Only APPROVED transactions can be refunded', status: row.status });
       }
 
+      // A card tender of an order that isn't PAID yet: void the order instead (keeps its balance true)
+      orderOfTransaction(row.id, (errO, order) => {
+        if (errO) return reply(500, { error: 'Database error' });
+        if (order && order.status !== 'PAID') {
+          return reply(422, { error: `Tender belongs to order ${order.id}; void the order`, order_id: order.id, order_status: order.status });
+        }
+
       refundableMinor(row, (errC, originalMinor) => {
         if (errC) return reply(500, { error: 'Database error' });
       db.get('SELECT COALESCE(SUM(amount_minor), 0) AS refunded FROM refunds WHERE transaction_id = ?',
@@ -721,9 +814,16 @@ app.post('/api/transactions/:id/refund', (req, res) => {
             });
         });
       });
+      });
     });
   });
 });
+
+// The split-tender order a card transaction belongs to, or null.
+function orderOfTransaction(transactionId, cb) {
+  db.get('SELECT o.* FROM order_tenders t JOIN orders o ON o.id = t.order_id WHERE t.transaction_id = ?',
+    [transactionId], (err, order) => cb(err, order || null));
+}
 
 // Refundable base for a transaction: the captured total (tip included) once CAPTURED, else the sale amount.
 function refundableMinor(row, cb) {
@@ -774,6 +874,15 @@ app.post('/api/transactions/:id/reversal', (req, res) => {
         return reply(422, { error: 'Only APPROVED transactions can be reversed', status: row.status });
       }
 
+      orderOfTransaction(row.id, (errO, order) => {
+        if (errO) return reply(500, { error: 'Database error' });
+        if (order) {
+          const error = order.status === 'PAID'
+            ? `Tender belongs to paid order ${order.id}; refund it instead`
+            : `Tender belongs to order ${order.id}; void the order`;
+          return reply(422, { error, order_id: order.id, order_status: order.status });
+        }
+
       db.get('SELECT COUNT(*) AS n FROM refunds WHERE transaction_id = ?', [row.id], (err2, c) => {
         if (err2) return reply(500, { error: 'Database error' });
         if (c.n > 0) return reply(409, { error: 'Transaction has refunds and cannot be reversed' });
@@ -805,6 +914,7 @@ app.post('/api/transactions/:id/reversal', (req, res) => {
               });
             });
           });
+      });
       });
     });
   });
@@ -922,6 +1032,235 @@ app.get('/api/transactions/:id/capture', (req, res) => {
   });
 });
 
+// ------------------------------------------------------------------------------------------------
+// Split tender: an order (one check) paid by several tenders, cards and/or cash.
+//   POST /api/orders                 { total_amount, currency?, merchant_id?, description? } -> 201 OPEN
+//   POST /api/orders/:id/tenders     { tender_type: card|cash, amount, card fields...,
+//                                      entry_mode?, fault?, partial_auth? }                   -> 201
+//   GET  /api/orders/:id
+//   POST /api/orders/:id/void        0400 for each approved card tender; cash RETURNED      -> VOIDED
+// OPEN -> PARTIALLY_PAID -> PAID. A card tender runs through processPayment (same 0100/0110, trace,
+// device log); its approved amount (partial approvals included) reduces the balance. A declined
+// tender is recorded and pays nothing. Cash may exceed the balance (change due). Tenders and voids
+// share withRefundLock with refunds, reversals and captures, so concurrent tenders can't overpay.
+// ------------------------------------------------------------------------------------------------
+const TENDER_TYPES = ['card', 'cash'];
+
+const dbGet = (sql, params = []) => new Promise((ok, fail) => db.get(sql, params, (e, r) => (e ? fail(e) : ok(r))));
+const dbAll = (sql, params = []) => new Promise((ok, fail) => db.all(sql, params, (e, r) => (e ? fail(e) : ok(r))));
+const dbRun = (sql, params = []) => new Promise((ok, fail) => db.run(sql, params, (e) => (e ? fail(e) : ok())));
+
+// Card tenders and cash still counting toward the order (not declined, reversed or returned)
+const ACTIVE_TENDER = (t) => (t.tender_type === 'card' ? t.status === 'APPROVED' : t.status === 'PAID');
+
+async function orderSummary(orderId) {
+  const o = await dbGet('SELECT * FROM orders WHERE id = ?', [orderId]);
+  if (!o) return null;
+  const tenders = await dbAll('SELECT * FROM order_tenders WHERE order_id = ? ORDER BY seq', [orderId]);
+  const refunds = await dbAll(
+    `SELECT r.transaction_id, COALESCE(SUM(r.amount_minor), 0) AS refunded FROM refunds r
+       JOIN order_tenders t ON t.transaction_id = r.transaction_id WHERE t.order_id = ? GROUP BY r.transaction_id`, [orderId]);
+  const refundedBy = Object.fromEntries(refunds.map((r) => [r.transaction_id, r.refunded]));
+  const paidMinor = tenders.filter(ACTIVE_TENDER).reduce((t, x) => t + x.approved_minor, 0);
+  const changeMinor = tenders.filter(ACTIVE_TENDER).reduce((t, x) => t + x.change_minor, 0);
+  const refundedMinor = Object.values(refundedBy).reduce((t, x) => t + x, 0);
+  return {
+    order_id: o.id,
+    status: o.status,
+    total_amount: o.total_minor / 100,
+    paid_amount: paidMinor / 100,
+    balance_due: o.status === 'VOIDED' ? 0 : (o.total_minor - paidMinor) / 100,
+    change_due: changeMinor / 100,
+    refunded_amount: refundedMinor / 100,
+    currency: o.currency,
+    merchant_id: o.merchant_id,
+    description: o.description,
+    created_at: o.created_at,
+    updated_at: o.updated_at,
+    tenders: tenders.map((t) => ({
+      tender_id: t.id,
+      seq: t.seq,
+      tender_type: t.tender_type,
+      status: t.status,
+      requested_amount: t.requested_minor / 100,
+      approved_amount: t.approved_minor / 100,
+      ...(t.tender_type === 'cash' ? { change_due: t.change_minor / 100 } : {}),
+      ...(t.tender_type === 'card' ? {
+        transaction_id: t.transaction_id,
+        response_code: t.response_code,
+        refunded_amount: (refundedBy[t.transaction_id] || 0) / 100
+      } : {}),
+      timestamp: t.timestamp
+    }))
+  };
+}
+
+function orderStatusFor(totalMinor, paidMinor) {
+  if (paidMinor >= totalMinor) return 'PAID';
+  return paidMinor > 0 ? 'PARTIALLY_PAID' : 'OPEN';
+}
+
+// Run processPayment and collect its (status code, body) instead of writing an HTTP response.
+function runPayment(input) {
+  return new Promise((resolve) => {
+    let code = 200;
+    const res = {
+      status(c) { code = c; return res; },
+      json(body) { resolve({ code, body }); return res; }
+    };
+    processPayment(input, res);
+  });
+}
+
+// Lock-holding async handler: one reply, lock always released.
+function lockedAsync(res, work) {
+  withRefundLock((release) => {
+    let done = false;
+    const reply = (code, body) => { if (done) return; done = true; release(); res.status(code).json(body); };
+    work(reply).catch((e) => { console.error(e); reply(500, { error: 'Database error' }); });
+  });
+}
+
+app.post('/api/orders', async (req, res) => {
+  const cfg = terminalConfig.get();
+  const { total_amount, currency = 'USD', merchant_id: merchantIdIn, description = 'Order' } = req.body || {};
+  const totalMinor = parseAmountMinor(total_amount);
+  if (totalMinor === null) {
+    return res.status(400).json({ error: 'Invalid total_amount: must be a positive number with at most 2 decimal places' });
+  }
+  if (currencyNumeric(currency) === null) {
+    return res.status(400).json({ error: `Unsupported currency (supported: ${Object.keys(CURRENCIES).join(', ')})` });
+  }
+  const id = uuidv4();
+  const now = new Date().toISOString();
+  try {
+    await dbRun('INSERT INTO orders (id, total_minor, currency, merchant_id, description, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [id, totalMinor, String(currency).trim().toUpperCase(), merchantIdIn === undefined ? cfg.merchant_id : merchantIdIn, description, 'OPEN', now, now]);
+    res.status(201).json(await orderSummary(id));
+  } catch (e) {
+    res.status(500).json({ error: 'Failed to store order' });
+  }
+});
+
+app.get('/api/orders/:id', async (req, res) => {
+  try {
+    const summary = await orderSummary(req.params.id);
+    if (!summary) return res.status(404).json({ error: 'Order not found' });
+    res.json(summary);
+  } catch (e) {
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
+app.post('/api/orders/:id/tenders', (req, res) => {
+  lockedAsync(res, async (reply) => {
+    const order = await dbGet('SELECT * FROM orders WHERE id = ?', [req.params.id]);
+    if (!order) return reply(404, { error: 'Order not found' });
+    if (order.status === 'VOIDED') return reply(422, { error: 'Order is voided', status: order.status });
+    if (order.status === 'PAID') return reply(409, { error: 'Order already paid', status: order.status });
+
+    const body = req.body || {};
+    const tenderType = String(body.tender_type || '').trim().toLowerCase();
+    if (!TENDER_TYPES.includes(tenderType)) {
+      return reply(400, { error: `Unsupported tender_type (supported: ${TENDER_TYPES.join(', ')})` });
+    }
+    const amountMinor = parseAmountMinor(body.amount);
+    if (amountMinor === null) {
+      return reply(400, { error: 'Invalid amount: must be a positive number with at most 2 decimal places' });
+    }
+    if (body.currency !== undefined && body.currency !== null && String(body.currency).trim().toUpperCase() !== order.currency) {
+      return reply(400, { error: `Tender currency must match the order (${order.currency})` });
+    }
+
+    const tenders = await dbAll('SELECT * FROM order_tenders WHERE order_id = ? ORDER BY seq', [order.id]);
+    const paidMinor = tenders.filter(ACTIVE_TENDER).reduce((t, x) => t + x.approved_minor, 0);
+    const balanceMinor = order.total_minor - paidMinor;
+    const seq = tenders.length + 1;
+    const tenderId = uuidv4();
+    const timestamp = new Date().toISOString();
+    let tender;
+    let transaction = null;
+
+    if (tenderType === 'cash') {
+      const applied = Math.min(amountMinor, balanceMinor);
+      tender = { id: tenderId, seq, tender_type: 'cash', transaction_id: null, requested_minor: amountMinor,
+        approved_minor: applied, change_minor: amountMinor - applied, status: 'PAID', response_code: null };
+    } else {
+      if (amountMinor > balanceMinor) {
+        return reply(422, { error: 'Tender exceeds balance due', balance_due: balanceMinor / 100, requested_amount: amountMinor / 100 });
+      }
+      const mode = body.capture_mode === undefined || body.capture_mode === null || body.capture_mode === '' ? 'sale' : String(body.capture_mode).trim().toLowerCase();
+      if (mode !== 'sale') {
+        return reply(400, { error: 'Order tenders are sales; capture_mode preauth is not supported' });
+      }
+      const { tender_type, capture_mode, ...cardFields } = body;
+      const result = await runPayment({
+        ...cardFields,
+        amount: amountMinor / 100,
+        currency: order.currency,
+        merchant_id: order.merchant_id,
+        description: `Order ${order.id} tender ${seq}`
+      });
+      if (result.code !== 200) return reply(result.code, result.body);
+      transaction = result.body;
+      const approved = transaction.status === 'APPROVED' ? Math.round(Number(transaction.amount) * 100) : 0;
+      tender = { id: tenderId, seq, tender_type: 'card', transaction_id: transaction.transaction_id, requested_minor: amountMinor,
+        approved_minor: approved, change_minor: 0, status: transaction.status, response_code: transaction.response_code };
+    }
+
+    await dbRun(`INSERT INTO order_tenders (id, order_id, seq, tender_type, transaction_id, requested_minor, approved_minor,
+      change_minor, status, response_code, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [tender.id, order.id, seq, tender.tender_type, tender.transaction_id, tender.requested_minor, tender.approved_minor,
+        tender.change_minor, tender.status, tender.response_code, timestamp]);
+    const newPaid = paidMinor + (ACTIVE_TENDER(tender) ? tender.approved_minor : 0);
+    await dbRun('UPDATE orders SET status = ?, updated_at = ? WHERE id = ?', [orderStatusFor(order.total_minor, newPaid), timestamp, order.id]);
+
+    const summary = await orderSummary(order.id);
+    reply(201, {
+      tender: summary.tenders.find((t) => t.tender_id === tenderId),
+      order: summary,
+      ...(transaction ? { transaction } : {})
+    });
+  });
+});
+
+app.post('/api/orders/:id/void', (req, res) => {
+  lockedAsync(res, async (reply) => {
+    const order = await dbGet('SELECT * FROM orders WHERE id = ?', [req.params.id]);
+    if (!order) return reply(404, { error: 'Order not found' });
+    if (order.status === 'VOIDED') return reply(409, { error: 'Order already voided', status: order.status });
+    if (order.status === 'PAID') return reply(422, { error: 'Order is paid; refund the tenders instead', status: order.status });
+
+    const tenders = await dbAll('SELECT * FROM order_tenders WHERE order_id = ? ORDER BY seq', [order.id]);
+    const reversals = [];
+    const timestamp = new Date().toISOString();
+    for (const t of tenders) {
+      if (t.tender_type === 'cash') {
+        if (t.status === 'PAID') await dbRun("UPDATE order_tenders SET status = 'RETURNED' WHERE id = ?", [t.id]);
+        continue;
+      }
+      if (t.status !== 'APPROVED') continue;
+      const row = await dbGet('SELECT * FROM transactions WHERE id = ?', [t.transaction_id]);
+      const amountMinor = Math.round(Number(row.amount) * 100);
+      const iso = buildFollowUpMessage({
+        mti: '0400',
+        processingCode: '000000',
+        amountMinor,
+        originalTransactionId: row.id,
+        originalFields: JSON.parse(row.iso8583_message).fields
+      });
+      const reversalId = uuidv4();
+      await dbRun('INSERT INTO reversals (id, transaction_id, amount_minor, timestamp, iso8583_message) VALUES (?, ?, ?, ?, ?)',
+        [reversalId, row.id, amountMinor, timestamp, JSON.stringify(iso)]);
+      await dbRun("UPDATE transactions SET status = 'REVERSED' WHERE id = ?", [row.id]);
+      await dbRun("UPDATE order_tenders SET status = 'REVERSED' WHERE id = ?", [t.id]);
+      reversals.push({ tender_id: t.id, transaction_id: row.id, reversal_id: reversalId, amount: amountMinor / 100, iso8583: iso });
+    }
+    await dbRun("UPDATE orders SET status = 'VOIDED', updated_at = ? WHERE id = ?", [timestamp, order.id]);
+    reply(200, { success: true, order: await orderSummary(order.id), reversals });
+  });
+});
+
 // APDU trace for a transaction: C-APDU/R-APDU steps, host events, TVR/TSI/CVM/CID explained,
 // a logcat-style log, and a DE55 required-tag check of the 0100 actually sent.
 app.get('/api/transactions/:id/apdu-trace', (req, res) => {
@@ -998,6 +1337,8 @@ app.post('/api/tools/emv-decode', (req, res) => {
 app.post('/api/admin/reset', (req, res) => {
   terminalConfig.reset();
   db.run('DELETE FROM apdu_traces');
+  db.run('DELETE FROM order_tenders');
+  db.run('DELETE FROM orders');
   db.run('DELETE FROM captures');
   db.run('DELETE FROM reversals');
   db.run('DELETE FROM refunds');
@@ -1031,6 +1372,10 @@ initializeDatabase().then(() => {
   console.log('  POST /api/transactions/:id/reversal   - Reverse an APPROVED auth with no refunds, or void an AUTHORIZED tab (0400)');
   console.log('  POST /api/transactions/:id/capture    - Capture a pre-auth with optional tip (0220/0230; capture_mode preauth)');
   console.log('  GET  /api/transactions/:id/capture    - Stored capture (0220/0230)');
+  console.log('  POST /api/orders                      - Open a split-tender order {total_amount}');
+  console.log('  POST /api/orders/:id/tenders          - Pay part of it: card (any /process options) or cash');
+  console.log('  GET  /api/orders/:id                  - Order with its tenders and balance due');
+  console.log('  POST /api/orders/:id/void             - Void an unpaid order (0400 per approved card tender)');
   console.log('  GET  /api/transactions/:id/apdu-trace - Card/terminal APDU trace, TVR/TSI/CVM/CID explained');
   console.log('  GET  /api/transactions/:id/device-log - Trace as a logcat (threadtime) device log\n');
   console.log('🧰 SUPPORT TOOLS:');

@@ -34,7 +34,7 @@
       <title>Approval rate</title>
       <single>
         <search>
-          <query>sourcetype="pos:transaction" card_brand="$brand$" | dedup transaction_id sortby -seq | stats count(eval(response_code="00")) as approved count as total | eval rate=round(approved/total*100,1) | fields rate</query>
+          <query>sourcetype="pos:transaction" card_brand="$brand$" | dedup transaction_id sortby -seq | stats count(eval(response_code="00" OR response_code="10")) as approved count as total | eval rate=round(approved/total*100,1) | fields rate</query>
           <earliest>$t.earliest$</earliest><latest>$t.latest$</latest>
         </search>
         <option name="unit">%</option>
@@ -98,7 +98,7 @@
       <title>Volume by card brand</title>
       <table>
         <search>
-          <query>sourcetype="pos:transaction" card_brand="$brand$" | dedup transaction_id sortby -seq | stats count as txns count(eval(response_code="00")) as approved sum(amount) as amount avg(amount) as avg_ticket by card_brand | eval approval_pct=round(approved/txns*100,1), amount=round(amount,2), avg_ticket=round(avg_ticket,2) | fields card_brand txns approval_pct amount avg_ticket | sort - txns</query>
+          <query>sourcetype="pos:transaction" card_brand="$brand$" | dedup transaction_id sortby -seq | stats count as txns count(eval(response_code="00" OR response_code="10")) as approved sum(amount) as amount avg(amount) as avg_ticket by card_brand | eval approval_pct=round(approved/txns*100,1), amount=round(amount,2), avg_ticket=round(avg_ticket,2) | fields card_brand txns approval_pct amount avg_ticket | sort - txns</query>
           <earliest>$t.earliest$</earliest><latest>$t.latest$</latest>
         </search>
       </table>

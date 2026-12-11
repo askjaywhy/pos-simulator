@@ -28,7 +28,12 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
                         reversals      id, transaction_id UNIQUE, amount_minor, iso8583_message (0400)
                         captures       id, transaction_id UNIQUE, base_minor, tip_minor, total_minor,
                                        iso8583_message (0220), iso8583_response (0230)
+                        orders         id, total_minor, currency, merchant_id, status (OPEN | PARTIALLY_PAID |
+                                       PAID | VOIDED), created_at, updated_at
+                        order_tenders  id, order_id, seq, tender_type (card | cash), transaction_id UNIQUE,
+                                       requested_minor, approved_minor, change_minor, status, response_code
                         decline_rules  card_pattern (exact PAN), response_code, decline_reason
+                        PREPAID_CARDS  (constant) 4000000000000606 balance 25.00, for partial approvals
 
   Launcher: START_POS_SIMULATOR.bat -> Start-POS-Simulator.ps1 -> 3 windows
             (scripts/run-backend.ps1, run-ui.ps1, run-tests.ps1). "test" / -RunTests runs the ready suite.
@@ -46,7 +51,7 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
   GET  /emv-tags                       tag dictionary
   GET  /iso8583-fields                 field dictionary
   GET  /field55/inspect?scheme=        sample 0100 + DE55 for visa|mastercard|amex|discover
-  POST /transactions/process           authorize -> 0100 + 0110
+  POST /transactions/process           authorize -> 0100 + 0110 (route -> processPayment(input, res))
   GET  /transactions/history           latest 50 (registered before /:id on purpose)
   GET  /transactions/:id               stored row
   GET  /transactions/:id/emv           stored EMV data
@@ -56,7 +61,11 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
   POST /transactions/:id/reversal      0400, status -> REVERSED (APPROVED, or AUTHORIZED = void the tab)
   POST /transactions/:id/capture       optional {amount, tip_amount}; 0220/0230, AUTHORIZED -> CAPTURED
   GET  /transactions/:id/capture       stored capture
-  POST /admin/reset                    clears transactions, refunds, reversals, captures
+  POST /orders                         {total_amount, currency?, merchant_id?, description?} -> 201 OPEN
+  POST /orders/:id/tenders             card (any /process options, via processPayment) | cash -> 201
+  GET  /orders/:id                     order, tenders, paid_amount, balance_due, change_due, refunded_amount
+  POST /orders/:id/void                OPEN/PARTIALLY_PAID -> 0400 per approved card tender, cash RETURNED
+  POST /admin/reset                    clears transactions, refunds, reversals, captures, orders
 
 =====================================================================================
 3. AUTHORIZATION FLOW  (POST /transactions/process)
@@ -143,7 +152,16 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
             stays AUTHORIZED. Refund: CAPTURED like APPROVED, cap = captured total; AUTHORIZED 422
             ("Capture or void ..."). Reversal: AUTHORIZED = void (0400 at the authorized amount);
             CAPTURED 422 ("must be refunded"). Every other status keeps the old 422 messages.
-  Capture shares the same lock.
+  Partial approval (opt-in partial_auth: true on /process): prepaid card over its 25.00 balance ->
+            APPROVED, DE39 10, 0110 DE4 = approved amount (0100 DE4 and 9F02 keep the requested
+            amount), stored amount = approved. Without the flag: 51. The trace treats 10 as an
+            approval (TC). Extra response keys only when partial_auth is supplied.
+  Split tender: card tenders run processPayment (same messages); approved amount (partial
+            included) reduces the balance; declines pay nothing; tender over the balance 422;
+            cash change_due. Void (unpaid orders only) reverses each approved card tender (0400).
+            Direct reversal/refund of a tender of an unpaid order: 422 "void the order"; of a PAID
+            order: refund allowed, reversal 422 "refund it instead".
+  Capture, tenders and order voids share the same lock.
   Both run through one in-process lock, so concurrent requests can't both pass the checks.
 
 =====================================================================================
@@ -154,6 +172,8 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
   •••• 4444  Mastercard  00        •••• 9987  Visa  41 Lost Card
   •••• 0005  Amex        00        Rules only (not in the UI dropdown):
   •••• 1117  Discover    00          4000000000000010 -> 54, 5105105105105100 -> 05
+                                     4000000000000606 -> prepaid, balance 25.00: over it 51,
+                                       or 10 (partial approval) with partial_auth (not in /test-cards)
 
   The cards stop approving after Dec 2028 unless SIM_NOW pins an earlier date.
   Tests assume SIM_NOW is unset.

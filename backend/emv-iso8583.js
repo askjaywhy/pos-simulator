@@ -565,6 +565,12 @@ class EMVTransaction {
     if (!this.noICC) this.iso8583Message.setField('55', this.emvTags.getTLVHex());
   }
 
+  // Partial approval: the issuer approved less than the 0100's DE4. Only the 0110 changes (DE4);
+  // the 0100 and DE55 (9F02) keep the requested amount the card and terminal used.
+  setApprovedAmount(amountMinor) {
+    this.approvedAmountMinor = amountMinor;
+  }
+
   // B2: TVR (95) and TSI (9B) as the terminal had them at 1st GENERATE AC (from the APDU trace),
   // so DE55 agrees with the trace (e.g. expired card, PIN try limit exceeded).
   setTerminalResults({ tvr, tsi } = {}) {
@@ -610,6 +616,10 @@ class EMVTransaction {
     const msg = new ISO8583Message();
     msg.setMTI('0110');
     for (const de of ['2', '3', '4', '11', '12', '13']) msg.setField(de, req[de]);
+    // Partial approval (DE39 10): the 0110's DE4 carries the approved amount, not the requested one.
+    if (this.approvedAmountMinor !== undefined && this.approvedAmountMinor !== null) {
+      msg.setField('4', String(this.approvedAmountMinor).padStart(12, '0'));
+    }
     if (this.authIdResponse) msg.setField('38', this.authIdResponse);
     msg.setField('39', this.responseCode || req['39']);
     for (const de of ['41', '42', '49']) msg.setField(de, req[de]);

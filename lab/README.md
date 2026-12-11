@@ -34,6 +34,11 @@ or refunded total. Every version uses the same Kafka key, so versions stay in or
   transaction isn't seen.
 - **Chargebacks:** allowed on `APPROVED` and `CAPTURED`; capped at the captured (or sale) amount
   minus refunds. Open tabs (`AUTHORIZED`), reversals and declines get 422.
+- **Partial approvals** (DE39 `10`, prepaid card `4000000000000606` with `partial_auth`): `APPROVED`
+  at the approved amount, `response_text` "Partial Approval"; Splunk approval-rate panels count
+  `00` and `10` as approvals.
+- **Split-tender orders:** card tenders are ordinary transactions, so they arrive like any sale;
+  voiding an order reverses its card tenders (`REVERSED`, seq 2). Cash tenders never reach the lab.
 - Unit tests (no Docker): `cd services; npm test` and `cd risk; npm test`.
 
 ## Requirements
@@ -59,7 +64,7 @@ If scripts are blocked: `powershell -ExecutionPolicy Bypass -File .\Start-Lab.ps
 ```powershell
 docker compose run --rm traffic                    # 100 mixed transactions at 2 TPS (approvals + 51/41 declines)
 docker compose run --rm -e COUNT=500 -e TPS=10 traffic
-docker compose run --rm verify                     # source-to-target check (29): sale, refund, reversal, pre-auth capture
+docker compose run --rm verify                     # source-to-target check (33): sale, refund, reversal, pre-auth capture, partial approval
 docker compose logs -f tx-producer tx-sinks        # watch messages flow
 docker exec -it pos-postgres psql -U poslab -d poslab
 .\Stop-Lab.ps1            # stop (keeps data)

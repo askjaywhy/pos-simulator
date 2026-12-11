@@ -36,6 +36,7 @@ const MIGRATION = `
   ALTER TABLE card_transactions ADD COLUMN IF NOT EXISTS seq             INT NOT NULL DEFAULT 1;
   ALTER TABLE card_transactions ADD COLUMN IF NOT EXISTS updated_at      TIMESTAMPTZ;
   INSERT INTO response_codes (code, description, category) VALUES
+      ('10', 'Partial Approval',    'approval'),
       ('30', 'Format Error',        'terminal / format'),
       ('75', 'PIN Tries Exceeded',  'card status'),
       ('91', 'Issuer Inoperative',  'issuer unavailable'),

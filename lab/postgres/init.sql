@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS response_codes (
 
 INSERT INTO response_codes (code, description, category) VALUES
     ('00', 'Approved',            'approval'),
+    ('10', 'Partial Approval',    'approval'),
     ('05', 'Do Not Honor',        'issuer decline'),
     ('41', 'Lost Card',           'fraud / pick-up'),
     ('43', 'Stolen Card',         'fraud / pick-up'),
