@@ -8,13 +8,14 @@ The [`lab/`](lab/) folder turns the simulator into an end-to-end payments QA env
 
 | Area | What it does | Tests |
 |---|---|---|
-| **Event pipeline** | Transactions stream through **Kafka** (keyed by card) to separate **Postgres** and **Splunk** consumer groups, with at-least-once, idempotent delivery | Source-to-target reconciliation (`verify`): 12 checks; crash-recovery test with no loss or duplicates |
-| **Fraud & chargebacks** | Rules engine (velocity, high amount, lost/stolen auto-block, approvals on blocked cards), analyst review, and the full dispute lifecycle through arbitration with Visa / Mastercard / Amex / Discover reason codes | `fraud-scenarios`: 39 checks + 12 unit tests |
-| **Java test suite** | **REST Assured** API and JSON Schema contract tests, **Cucumber** BDD chargeback scenarios, **Selenium** Page Object UI tests verified against the API | 54 tests, all passing |
+| **Event pipeline** | Transactions stream through **Kafka** (keyed by card) to separate **Postgres** and **Splunk** consumer groups, with at-least-once, idempotent delivery | Source-to-target reconciliation (`verify`): 33 checks across sale, refund, reversal, pre-auth capture and partial approval; crash-recovery test with no loss or duplicates |
+| **Fraud & chargebacks** | Rules engine (velocity, high amount, lost/stolen auto-block, approvals on blocked cards), analyst review, and the full dispute lifecycle through arbitration with Visa / Mastercard / Amex / Discover reason codes | `fraud-scenarios`: 39 checks + 14 unit tests |
+| **Java test suite** | **REST Assured** API and JSON Schema contract tests, **Cucumber** BDD chargeback scenarios, **Selenium** Page Object UI tests verified against the API, plus SOAP service tests | 108 tests, all passing |
 | **Monitoring** | Splunk dashboards for approval rate, declines by DE39, fraud alerts, rule precision and chargeback outcomes | SQL data-quality checks |
 
 ### Defects found
 API testing uncovered **8 defects in the simulator**, each with steps, expected vs. actual, root cause and fix, plus an automated test that fails until it's fixed. See [`lab/java-tests/DEFECTS.md`](lab/java-tests/DEFECTS.md).
+Source-to-target reconciliation in the lab found **4 more, in the data pipeline** (all fixed in `db6e3d7`): a reversed sale stayed APPROVED downstream and could be charged back; a terminated transaction's null response code stalled the Postgres sink; settlement in Postgres couldn't reconcile with the host (refunds and captures weren't modelled); and a producer restart re-sent history to Splunk.
 
 | ID | Defect | Severity |
 |---|---|---|
@@ -31,7 +32,7 @@ API testing uncovered **8 defects in the simulator**, each with steps, expected 
 ```powershell
 cd lab
 .\Start-Lab.ps1                                   # Kafka, Postgres, Splunk, risk service
-docker compose run --rm java-tests                # REST Assured + Cucumber + Selenium (54 tests)
+docker compose run --rm java-tests                # REST Assured + Cucumber + Selenium + SOAP (108 tests)
 docker compose run --rm --build fraud-scenarios   # fraud & chargeback suite (39 checks)
 docker compose run --rm verify                    # pipeline source-to-target check
 ```
@@ -121,7 +122,7 @@ pos-simulator/
 ## 🏗️ Architecture
 
 ### Backend (Node.js + Express)
-- **server.js** - RESTful API with 14 endpoints
+- **server.js** - RESTful API with 27 endpoints
 - **emv-iso8583.js** - Core payment processing module
   - `EMVTags` class - 28-tag dictionary with TLV encode/decode
   - `ISO8583Message` class - Builds ISO 8583 messages with hex output
@@ -576,5 +577,5 @@ Test/Development Use Only - Do not use with real card data
 ---
 
 **Version:** 1.0.0  
-**Last Updated:** 2026-11-17  
+**Last Updated:** 2026-12-10  
 **Status:** Test/development tool. See the [defect log](lab/java-tests/DEFECTS.md)

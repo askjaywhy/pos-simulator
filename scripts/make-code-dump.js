@@ -21,7 +21,8 @@ const out = path.resolve(process.argv[2] || path.join(os.homedir(), 'pos-handoff
 
 const git = (args) => execSync(`git ${args}`, { cwd: root, encoding: 'utf8' }).split('\n').map((s) => s.trim()).filter(Boolean);
 const head = git('rev-parse --short HEAD')[0];
-const dirty = git('status --porcelain').length > 0;
+// POS_Simulator_Status.md is a local, never-committed notes file: it doesn't count as uncommitted work.
+const dirty = git('status --porcelain').filter((l) => !/POS_Simulator_Status\.md$/.test(l)).length > 0;
 const files = [...new Set([...git('ls-files'), ...git('ls-files --others --exclude-standard')])].sort();
 
 const EXCLUDE_DIRS = /(^|\/)(node_modules|test-results|playwright-report|heal-log|_to_delete|target|\.git)(\/|$)/;
