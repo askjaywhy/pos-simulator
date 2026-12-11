@@ -6,6 +6,7 @@ const { Kafka, logLevel } = require('kafkajs');
 const { applySchema } = require('./db');
 const { startEngine } = require('./engine');
 const { buildApi } = require('./api');
+const { makeIssuer } = require('./issuer');
 
 const PORT = Number(process.env.PORT || 3002);
 const brokers = (process.env.KAFKA_BROKERS || 'localhost:9094').split(',');
@@ -40,13 +41,17 @@ async function main() {
     await producer.send({ topic, messages: [{ key: String(key || ''), value: JSON.stringify(body) }] });
   };
 
+  // C1: card blocks are pushed to the authorization host (POS simulator) at POS_API
+  const issuer = makeIssuer();
+  log('issuer sync', { POS_API: process.env.POS_API || 'not configured (blocks stay in the risk service only)' });
+
   const app = express();
   app.use(express.json());
-  app.use('/api', buildApi(publish));
+  app.use('/api', buildApi(publish, issuer));
   app.use(express.static(path.join(__dirname, 'public')));
   app.listen(PORT, () => log('risk API and console listening', { url: `http://localhost:${PORT}` }));
 
-  await retry('fraud engine start', () => startEngine(kafka, publish, TOPIC));
+  await retry('fraud engine start', () => startEngine(kafka, publish, TOPIC, issuer));
 }
 
 main().catch((err) => {

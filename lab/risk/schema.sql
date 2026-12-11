@@ -67,6 +67,11 @@ CREATE TABLE IF NOT EXISTS card_blocks (
 );
 -- At most one active block per card
 CREATE UNIQUE INDEX IF NOT EXISTS ux_card_blocks_active ON card_blocks (card_masked) WHERE active;
+-- C1: issuer sync (the block pushed to the authorization host). Idempotent for existing volumes.
+ALTER TABLE card_blocks ADD COLUMN IF NOT EXISTS issuer_txn_id   TEXT;  -- transaction used to name the card to the issuer
+ALTER TABLE card_blocks ADD COLUMN IF NOT EXISTS issuer_block_id TEXT;  -- the simulator's block id
+ALTER TABLE card_blocks ADD COLUMN IF NOT EXISTS issuer_sync     TEXT;  -- synced | failed: ... | skipped: ...
+ALTER TABLE card_blocks ADD COLUMN IF NOT EXISTS issuer_release  TEXT;  -- released | failed: ... | skipped: ...
 
 -- ---------- Disputes / chargebacks ----------
 CREATE TABLE IF NOT EXISTS chargeback_reason_codes (

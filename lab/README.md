@@ -108,7 +108,7 @@ pos.transactions ──► fraud-engine ──► fraud_alerts, card_blocks ─�
 | LOST_STOLEN | DE39 = 41 or 43. **The card is blocked automatically.** | high |
 | BLOCKED_CARD_ACTIVITY | an APPROVED authorization on a card with an active block | critical |
 
-The simulator doesn't check fraud blocks, so BLOCKED_CARD_ACTIVITY catches approvals that a real issuer should have declined.
+**Card blocks reach the authorization host (C1).** Every block (analyst, console, SOAP `BlockCard`, LOST_STOLEN auto-block) is pushed to the simulator's `POST /api/cards/blocks`, naming the card by a transaction it made (the `transaction_id` you pass, else the latest one loaded for that masked card, else the triggering transaction for an auto-block). The simulator then declines that card **59**. A release is pushed too. Each block records the outcome in `issuer_sync` (`synced`, `failed: …`, `skipped: no transaction seen for this card`) and `issuer_release`. The push is best-effort after the database commit, so BLOCKED_CARD_ACTIVITY stays as the detective control: it fires only if a sync failed and the card was approved. The simulator keeps blocks in memory, so restarting or resetting it drops them (`issuer_release` then says `skipped: issuer no longer has the block`).
 
 **Chargeback lifecycle**
 `CHARGEBACK_FILED → REPRESENTED → PRE_ARBITRATION → ARBITRATION → CLOSED_*`. Other exits are merchant accepts, issuer accepts the representment, or issuer withdraws. The cardholder gets provisional credit when the chargeback is filed. If the merchant wins, that credit is reversed.
@@ -127,7 +127,7 @@ Confirming fraud on an approved transaction automatically files a fraud chargeba
 ```powershell
 docker compose up -d --build                         # starts risk-service with everything else
 docker restart pos-splunk                            # first time only: loads the new Splunk dashboard
-docker compose run --rm --build fraud-scenarios      # 8 scenarios, ~40 checks, PASS/FAIL table
+docker compose run --rm --build fraud-scenarios      # 8 scenarios, 44 checks, PASS/FAIL table
 docker compose run --rm traffic                      # normal traffic (2 TPS)
 docker compose run --rm -e TPS=8 traffic             # bot-like traffic: watch VELOCITY fire
 ```
@@ -151,7 +151,7 @@ docker compose run --rm -e TPS=8 traffic             # bot-like traffic: watch V
 | `GET /api/fraud/rules`, `PUT /api/fraud/rules/:id` | view / tune rules (`{enabled, severity, params}`) |
 | `GET /api/fraud/alerts?status=&rule_id=&card=` | list alerts |
 | `POST /api/fraud/alerts/:id/review` | `{decision: CONFIRMED_FRAUD or FALSE_POSITIVE, analyst, note}` |
-| `GET /api/cards/blocks?active=true`, `POST /api/cards/blocks`, `POST /api/cards/blocks/:id/release` | card blocks (`{card: "1117", reason}`) |
+| `GET /api/cards/blocks?active=true`, `POST /api/cards/blocks`, `POST /api/cards/blocks/:id/release` | card blocks (`{card: "1117", reason, transaction_id?}`); the response adds `issuer_sync` |
 | `GET /api/disputes/reason-codes?network=VISA` | reason codes |
 | `GET /api/disputes?open=true`, `GET /api/disputes/:id` | disputes and audit trail |
 | `POST /api/disputes` | `{transaction_id, reason_code, amount?, note?}` |

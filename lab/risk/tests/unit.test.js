@@ -98,3 +98,49 @@ test('declined or reversed transaction on a blocked card is not BLOCKED_CARD_ACT
     assert.deepEqual(ids(evaluate(tx({ status, response_code: '05' }), RULES, { velocityCount: 1, cardBlocked: true })), [], status);
   }
 });
+
+// ---------- C1: issuer sync (risk service -> authorization host) ----------
+const { makeIssuer } = require('../issuer');
+const fakeFetch = (status, body, calls = []) => async (url, opts) => {
+  calls.push({ url, body: JSON.parse(opts.body) });
+  if (status instanceof Error) throw status;
+  return { status, json: async () => body };
+};
+
+test('issuer sync: a block names the card by transaction id and records synced', async () => {
+  const calls = [];
+  const issuer = makeIssuer({ baseUrl: 'http://sim/api', fetchImpl: fakeFetch(201, { block_id: 'b-1' }, calls) });
+  const out = await issuer.block({ transactionId: 'tx-1', reason: 'lost', source: 'rule:LOST_STOLEN' });
+  assert.deepEqual(out, { issuer_sync: 'synced', issuer_block_id: 'b-1' });
+  assert.equal(calls[0].url, 'http://sim/api/cards/blocks');
+  assert.deepEqual(calls[0].body, { transaction_id: 'tx-1', reason: 'lost', source: 'rule:LOST_STOLEN' });
+});
+
+test('issuer sync: already blocked at the issuer adopts that block; errors are recorded, never thrown', async () => {
+  const adopt = makeIssuer({ baseUrl: 'http://sim/api', fetchImpl: fakeFetch(409, { block_id: 'b-9', error: 'dup' }) });
+  assert.deepEqual(await adopt.block({ transactionId: 't', reason: 'r' }), { issuer_sync: 'synced (already blocked at issuer)', issuer_block_id: 'b-9' });
+  const notFound = makeIssuer({ baseUrl: 'http://sim/api', fetchImpl: fakeFetch(404, { error: 'Transaction not found' }) });
+  assert.equal((await notFound.block({ transactionId: 't', reason: 'r' })).issuer_sync, 'failed: HTTP 404 Transaction not found');
+  const down = makeIssuer({ baseUrl: 'http://sim/api', fetchImpl: fakeFetch(new Error('ECONNREFUSED')) });
+  assert.deepEqual(await down.block({ transactionId: 't', reason: 'r' }), { issuer_sync: 'failed: ECONNREFUSED', issuer_block_id: null });
+});
+
+test('issuer sync: skipped without POS_API or without a transaction for the card', async () => {
+  const calls = [];
+  const noUrl = makeIssuer({ baseUrl: null, fetchImpl: fakeFetch(201, {}, calls) });
+  assert.equal((await noUrl.block({ transactionId: 't', reason: 'r' })).issuer_sync, 'skipped: POS_API not configured');
+  const noTxn = makeIssuer({ baseUrl: 'http://sim/api', fetchImpl: fakeFetch(201, {}, calls) });
+  assert.equal((await noTxn.block({ transactionId: null, reason: 'r' })).issuer_sync, 'skipped: no transaction seen for this card');
+  assert.equal(calls.length, 0);
+});
+
+test('issuer release: released, already released, gone after a simulator restart, never synced', async () => {
+  const calls = [];
+  const ok = makeIssuer({ baseUrl: 'http://sim/api', fetchImpl: fakeFetch(200, {}, calls) });
+  assert.equal(await ok.release('b-1', 'analyst'), 'released');
+  assert.equal(calls[0].url, 'http://sim/api/cards/blocks/b-1/release');
+  assert.deepEqual(calls[0].body, { released_by: 'analyst' });
+  assert.equal(await makeIssuer({ baseUrl: 'x', fetchImpl: fakeFetch(409, {}) }).release('b', 'a'), 'released (already released at issuer)');
+  assert.match(await makeIssuer({ baseUrl: 'x', fetchImpl: fakeFetch(404, {}) }).release('b', 'a'), /^skipped: issuer no longer has the block/);
+  assert.equal(await ok.release(null, 'a'), 'skipped: block was never synced');
+});

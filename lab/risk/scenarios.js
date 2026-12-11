@@ -112,21 +112,36 @@ async function main() {
     check(s, 'card •••• 9987 automatically blocked', true, blocks.some((b) => b.card_masked === '•••• 9987'));
   }
 
-  // S4 Approved on a blocked card -> critical alert (simulator does not honor blocks)
+  // S4 Blocked card is declined at authorization (C1). The risk service pushes the block to the
+  // authorization host (POS simulator), naming the card by a transaction it made; the next sale
+  // declines 59, so no BLOCKED_CARD_ACTIVITY alert (that rule now only catches a failed sync).
   {
     const s = 'S4 blocked card';
-    let block = await risk('/cards/blocks', 'POST', { card: '4444', reason: `scenario ${RUN}`, analyst: 'scenarios' });
-    let blockId = block.data.block_id;
-    if (block.status === 409) blockId = null; // already blocked by someone else; leave it as found
-    check(s, 'block created (201) or already active (409)', true, [201, 409].includes(block.status));
-    const tx = await pay(CARD.MC, 18.25, `POS-${RUN}`);
-    const crit = await waitFor('BLOCKED_CARD_ACTIVITY alert', async () =>
-      (await alertsFor({ rule_id: 'BLOCKED_CARD_ACTIVITY', card: '4444' })).find((a) => a.transaction_id === tx.transaction_id));
-    check(s, 'critical alert for approved txn on blocked card', 'critical', crit.severity);
-    if (blockId) {
-      const rel = await risk(`/cards/blocks/${blockId}/release`, 'POST', { analyst: 'scenarios' });
-      check(s, 'cleanup: block released', 200, rel.status);
+    // Clean precondition: a leftover block on •••• 4444 may never have reached the simulator
+    for (const b of (await risk('/cards/blocks?active=true')).data.blocks.filter((x) => x.card_masked === '•••• 4444')) {
+      await risk(`/cards/blocks/${b.block_id}/release`, 'POST', { analyst: 'scenarios' });
     }
+    const before = await pay(CARD.MC, 18.25, `POS-${RUN}`);
+    check(s, 'card approves before the block', 'APPROVED 00', `${before.status} ${before.response_code}`);
+    const block = await risk('/cards/blocks', 'POST', { card: '4444', transaction_id: before.transaction_id, reason: `scenario ${RUN}`, analyst: 'scenarios' });
+    check(s, 'block created (201)', 201, block.status);
+    check(s, 'block pushed to the authorization host', 'synced', block.data.issuer_sync);
+    try {
+      const tx = await pay(CARD.MC, 18.25, `POS-${RUN}`);
+      check(s, 'simulator declines the blocked card 59', 'DECLINED 59', `${tx.status} ${tx.response_code}`);
+      await waitLoaded(tx.transaction_id);
+      await sleep(2000); // the fraud engine consumes the same event
+      const crit = (await alertsFor({ rule_id: 'BLOCKED_CARD_ACTIVITY', card: '4444' })).filter((a) => a.transaction_id === tx.transaction_id);
+      check(s, 'no BLOCKED_CARD_ACTIVITY alert for the declined sale', 0, crit.length);
+    } finally {
+      if (block.status === 201) {
+        const rel = await risk(`/cards/blocks/${block.data.block_id}/release`, 'POST', { analyst: 'scenarios' });
+        check(s, 'block released', 200, rel.status);
+        check(s, 'release pushed to the authorization host', 'released', rel.data.issuer_release);
+      }
+    }
+    const after = await pay(CARD.MC, 18.25, `POS-${RUN}`);
+    check(s, 'card approves again after the release', 'APPROVED 00', `${after.status} ${after.response_code}`);
   }
 
   // S5 Confirm fraud on S2 -> automatic fraud chargeback (AMEX F29)

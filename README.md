@@ -9,13 +9,14 @@ The [`lab/`](lab/) folder turns the simulator into an end-to-end payments QA env
 | Area | What it does | Tests |
 |---|---|---|
 | **Event pipeline** | Transactions stream through **Kafka** (keyed by card) to separate **Postgres** and **Splunk** consumer groups, with at-least-once, idempotent delivery | Source-to-target reconciliation (`verify`): 33 checks across sale, refund, reversal, pre-auth capture and partial approval; crash-recovery test with no loss or duplicates |
-| **Fraud & chargebacks** | Rules engine (velocity, high amount, lost/stolen auto-block, approvals on blocked cards), analyst review, and the full dispute lifecycle through arbitration with Visa / Mastercard / Amex / Discover reason codes | `fraud-scenarios`: 39 checks + 14 unit tests |
+| **Fraud & chargebacks** | Rules engine (velocity, high amount, lost/stolen auto-block, approvals on blocked cards), card blocks pushed to the authorization host (a blocked card declines 59), analyst review, and the full dispute lifecycle through arbitration with Visa / Mastercard / Amex / Discover reason codes | `fraud-scenarios`: 39 checks + 14 unit tests |
 | **Java test suite** | **REST Assured** API and JSON Schema contract tests, **Cucumber** BDD chargeback scenarios, **Selenium** Page Object UI tests verified against the API, plus SOAP service tests | 108 tests, all passing |
 | **Monitoring** | Splunk dashboards for approval rate, declines by DE39, fraud alerts, rule precision and chargeback outcomes | SQL data-quality checks |
 
 ### Defects found
 API testing uncovered **8 defects in the simulator**, each with steps, expected vs. actual, root cause and fix, plus an automated test that fails until it's fixed. See [`lab/java-tests/DEFECTS.md`](lab/java-tests/DEFECTS.md).
 Source-to-target reconciliation in the lab found **4 more, in the data pipeline** (all fixed in `db6e3d7`): a reversed sale stayed APPROVED downstream and could be charged back; a terminated transaction's null response code stalled the Postgres sink; settlement in Postgres couldn't reconcile with the host (refunds and captures weren't modelled); and a producer restart re-sent history to Splunk.
+The fraud scenarios found **1 more, across systems** (C1, **fixed**): a card blocked in the risk service (by an analyst or the lost/stolen rule) was still approved by the simulator, because the authorization host never saw the block. The risk service now pushes each block and release to the simulator, which declines a blocked card with DE39 `59` (see [Card Blocks](#card-blocks-issuer-card-status)).
 
 | ID | Defect | Severity |
 |---|---|---|
@@ -33,7 +34,7 @@ Source-to-target reconciliation in the lab found **4 more, in the data pipeline*
 cd lab
 .\Start-Lab.ps1                                   # Kafka, Postgres, Splunk, risk service
 docker compose run --rm java-tests                # REST Assured + Cucumber + Selenium + SOAP (108 tests)
-docker compose run --rm --build fraud-scenarios   # fraud & chargeback suite (39 checks)
+docker compose run --rm --build fraud-scenarios   # fraud & chargeback suite (44 checks)
 docker compose run --rm verify                    # pipeline source-to-target check
 ```
 Full guide: [`lab/README.md`](lab/README.md) · Java suite: [`lab/java-tests/README.md`](lab/java-tests/README.md)
@@ -45,6 +46,7 @@ Full guide: [`lab/README.md`](lab/README.md) · Java suite: [`lab/java-tests/REA
 - ✅ **Test Cards** - 4 approval brands, 4 decline codes (05, 41, 51, 54) and a prepaid card for partial approvals (10)
 - ✅ **Restaurant pre-auth + tip** - Opt-in `capture_mode: "preauth"` opens a tab (AUTHORIZED); `POST /:id/capture` adds the tip (0220/0230, DE54) within a 20% tolerance; void before capture, refund after
 - ✅ **Split tender + partial approval** - `POST /api/orders` opens a check; pay it with several cards and/or cash (`/orders/:id/tenders`), with change due on cash; opt-in `partial_auth` approves a prepaid card for its balance (DE39 10) and the rest goes on another tender; void an unpaid order (0400 per card tender)
+- ✅ **Card blocks (issuer card status)** - `POST /api/cards/blocks` by transaction id or PAN; the next authorization on that card declines DE39 `59`. The card is recognised by a PAN token (HMAC), never a stored PAN. The lab's risk service pushes its blocks here
 - ✅ **RESTful API** - Transaction processing, history, refunds, EMV and ISO 8583 inspection
 - ✅ **APDU trace + decoder** - Every transaction gets a contact EMV kernel trace (C-APDU / R-APDU, status words, TVR/TSI/CVM/CID explained, logcat-style log); `tools/emv-decode.js` decodes TVR, TSI, CVM, CID, SW, TLV, DE55 and raw APDU logs
 - ✅ **Fault injection** - Opt-in `fault` on `/process`: app not found (6A82), PIN try limit (6983), malformed DE55, host timeout with timeout reversal, issuer 91/96, issuer authentication failure (6300), card removed before 2nd GENERATE AC. Each maps to an SDK-style error code (`ERR_*`)
@@ -122,7 +124,7 @@ pos-simulator/
 ## 🏗️ Architecture
 
 ### Backend (Node.js + Express)
-- **server.js** - RESTful API with 27 endpoints
+- **server.js** - RESTful API with 30 endpoints
 - **emv-iso8583.js** - Core payment processing module
   - `EMVTags` class - 28-tag dictionary with TLV encode/decode
   - `ISO8583Message` class - Builds ISO 8583 messages with hex output
@@ -281,6 +283,26 @@ POST /api/orders/{id}/void       # 200: { order (VOIDED), reversals: [{ tender_i
 - Not modelled: splitting pre-auth tabs (tip per card), splitting by seat or item, gift-card balance
   inquiry.
 
+### Card Blocks (issuer card status)
+```bash
+POST /api/cards/blocks               { "transaction_id": "<a transaction the card made>", "reason": "...", "source": "..." }
+POST /api/cards/blocks               { "card_number": "4242424242424242", "reason": "..." }     # either one, not both
+# 201: { block_id, card_masked, card_brand, reason, source, active: true, created_at, ... }
+POST /api/cards/blocks/{id}/release  { "released_by": "analyst-1" }    # 200; already released 409; unknown 404
+GET  /api/cards/blocks?active=true   # masked cards only
+```
+
+- The next authorization on a blocked card is `DECLINED` **59** `Card blocked (suspected fraud)`: no DE38,
+  DE39 `59`, tag `8A` `3539`, AAC at 2nd GENERATE AC. The response has the default keys (no extras).
+- Decision order: exact-PAN decline rule → **block (59)** → expiry (54) → prepaid → approve.
+- The simulator recognises a card by a **PAN token** (HMAC-SHA256 of the PAN, key `PAN_TOKEN_KEY`, a lab
+  default otherwise), stored per transaction. The full PAN is still never stored or returned.
+- Blocks live in memory like everything else: `POST /api/admin/reset` or a restart clears them.
+- Refunds, reversals and captures of earlier approvals still work (they aren't new authorizations).
+- In the lab, the risk service pushes every block (analyst, SOAP `BlockCard`, lost/stolen auto-block) and
+  release here and records `issuer_sync` / `issuer_release` on its own block. BLOCKED_CARD_ACTIVITY stays
+  as the detective control for a sync that failed.
+
 ### APDU Trace
 ```bash
 GET /api/transactions/{id}/apdu-trace
@@ -407,6 +429,11 @@ GET  /api/transactions/:id/capture           # Stored capture
 GET  /api/transactions/:id/apdu-trace        # Card/terminal APDU trace, TVR/TSI/CVM/CID explained
 GET  /api/transactions/:id/device-log        # Trace as a logcat (threadtime) device log
 GET  /api/field55/inspect?scheme=visa        # Sample DE55 / ISO message, no transaction
+
+# Card blocks (issuer card status)
+POST /api/cards/blocks                       # Block a card {transaction_id | card_number, reason}: next auth declines 59
+POST /api/cards/blocks/:id/release           # Release a block
+GET  /api/cards/blocks                       # Blocks (masked cards; ?active=true|false)
 
 # Support tools
 GET  /api/faults                             # Fault catalogue (opt-in "fault" on /process)

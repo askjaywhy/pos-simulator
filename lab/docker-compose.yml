@@ -150,7 +150,10 @@ services:
     container_name: pos-risk-service
     ports:
       - "3002:3002"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
+      <<: *sim                  # POS_API: card blocks are pushed to the simulator (C1)
       KAFKA_BROKERS: kafka:9092
       TOPIC: pos.transactions
       PGHOST: postgres

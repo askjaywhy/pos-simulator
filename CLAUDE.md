@@ -42,6 +42,13 @@ page-object UI test layer for this simulator. These rules bind all of them.
   body), so any change there affects both. Specs: `partial-approval.spec.js` (13),
   `split-tender.spec.js` (19). Keep the prepaid card **out of** `TEST_CARDS`
   (`SimulatorApiTest.testCards` pins six; the UI dropdown and its screenshot read that list).
+- **Card blocks (C1):** `POST /api/cards/blocks` {transaction_id | card_number, reason, source?},
+  `/cards/blocks/:id/release`, `GET /cards/blocks?active=`. A blocked card declines **59**
+  (`hostLookup`: decline rule → block → expiry → prepaid). Cards are matched by a PAN token
+  (`panToken()`, HMAC-SHA256, `pan_tokens` table per transaction); never store or return the PAN
+  or the token. No extra response keys on a 59. Spec: `card-blocks.spec.js` (14), card
+  `4242424242424242` only, every test releases its blocks (a leftover block on a shared card
+  breaks other suites). The lab risk service pushes blocks here (`lab/risk/issuer.js`).
 
 ## Test cards (from `backend/server.js` TEST_CARDS and the UI dropdown)
 | Card (mask in output) | Brand | Expected |

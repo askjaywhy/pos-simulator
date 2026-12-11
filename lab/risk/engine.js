@@ -80,7 +80,27 @@ async function scoreEvent(e) {
   });
 }
 
-async function startEngine(kafka, publish, topic) {
+// C1: an automatic block (LOST_STOLEN) is pushed to the authorization host with the transaction
+// that triggered it, after the scoring transaction committed.
+async function syncAutoBlocks(issuer, published, transactionId) {
+  if (!issuer) return published;
+  const { syncBlock } = require('./api');
+  const out = [];
+  for (const ev of published) {
+    if (ev.event_type !== 'card.blocked') { out.push(ev); continue; }
+    const { event_type, ...row } = ev;
+    try {
+      out.push({ event_type, ...(await syncBlock(issuer, row, transactionId)) });
+    } catch (err) {
+      // Never lose the card.blocked event (a retry would see the transaction as already scored)
+      log('issuer sync not recorded', { block_id: row.block_id, error: err.message });
+      out.push(ev);
+    }
+  }
+  return out;
+}
+
+async function startEngine(kafka, publish, topic, issuer) {
   const consumer = kafka.consumer({ groupId: 'fraud-engine' });
   await consumer.connect();
   await consumer.subscribe({ topic, fromBeginning: true });
@@ -90,6 +110,7 @@ async function startEngine(kafka, publish, topic) {
       for (let attempt = 1; ; attempt++) {
         try {
           const r = await scoreEvent(e);
+          if (!r.skipped) r.published = await syncAutoBlocks(issuer, r.published, e.transaction_id);
           for (const ev of r.published) await publish('pos.fraud.alerts', ev.card_masked, ev);
           if (r.published.length) log('alerts', { id: e.transaction_id, events: r.published.map((p) => p.rule_id || p.event_type) });
           return;
@@ -105,4 +126,4 @@ async function startEngine(kafka, publish, topic) {
   return consumer;
 }
 
-module.exports = { startEngine, scoreEvent };
+module.exports = { startEngine, scoreEvent, syncAutoBlocks };

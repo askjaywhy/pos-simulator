@@ -8,7 +8,28 @@ const fsm = require('./fsm');
 
 const DISPUTE_WINDOW_DAYS = 120;
 
-function buildApi(publish) {
+// Push a new block to the issuer and record the outcome on the row (C1). Issuer errors are recorded
+// in issuer_sync, not thrown.
+async function syncBlock(issuer, row, transactionId) {
+  const out = await issuer.block({ transactionId, reason: row.reason, source: row.source });
+  const { rows } = await pool.query(
+    'UPDATE card_blocks SET issuer_txn_id = $2, issuer_block_id = $3, issuer_sync = $4 WHERE block_id = $1 RETURNING *',
+    [row.block_id, transactionId || null, out.issuer_block_id, out.issuer_sync]);
+  return rows[0] || row;
+}
+
+// Latest simulator transaction the pipeline has loaded for a masked card (null if none yet).
+async function latestTransactionFor(card) {
+  try {
+    const { rows } = await pool.query(
+      'SELECT id FROM card_transactions WHERE card_masked = $1 ORDER BY txn_time DESC LIMIT 1', [card]);
+    return rows.length ? rows[0].id : null;
+  } catch (err) {
+    return null; // card_transactions not created yet (pg-sink has not started)
+  }
+}
+
+function buildApi(publish, issuer) {
   const r = express.Router();
   const wrap = (fn) => (req, res) => fn(req, res).catch((err) => {
     console.error(err);
@@ -131,14 +152,21 @@ function buildApi(publish) {
     const reason = req.body && String(req.body.reason || '').trim();
     if (!card) return res.status(422).json({ error: "card is required (last 4 digits, e.g. '1117' or '•••• 1117')" });
     if (!reason) return res.status(422).json({ error: 'reason is required' });
+    const txnIn = req.body.transaction_id;
+    if (txnIn !== undefined && txnIn !== null && (typeof txnIn !== 'string' || !txnIn.trim())) {
+      return res.status(422).json({ error: 'transaction_id must be a non-empty string' });
+    }
     const { rows } = await pool.query(
       `INSERT INTO card_blocks (card_masked, reason, source) VALUES ($1,$2,$3)
        ON CONFLICT (card_masked) WHERE active DO NOTHING RETURNING *`,
       [card, reason, `analyst:${req.body.analyst || 'analyst'}`]
     );
     if (!rows.length) return res.status(409).json({ error: `${card} already has an active block` });
-    await publish('pos.fraud.alerts', card, { event_type: 'card.blocked', ...rows[0] });
-    res.status(201).json(rows[0]);
+    // C1: tell the authorization host, naming the card by a transaction it made
+    const txnId = txnIn ? txnIn.trim() : await latestTransactionFor(card);
+    const blocked = await syncBlock(issuer, rows[0], txnId);
+    await publish('pos.fraud.alerts', card, { event_type: 'card.blocked', ...blocked });
+    res.status(201).json(blocked);
   }));
 
   r.post('/cards/blocks/:id/release', wrap(async (req, res) => {
@@ -148,8 +176,11 @@ function buildApi(publish) {
       [req.params.id, (req.body && req.body.analyst) || 'analyst']
     );
     if (!rows.length) return res.status(409).json({ error: 'block not found or already released' });
-    await publish('pos.fraud.alerts', rows[0].card_masked, { event_type: 'card.unblocked', ...rows[0] });
-    res.json(rows[0]);
+    const issuerRelease = await issuer.release(rows[0].issuer_block_id, rows[0].released_by);
+    const upd = await pool.query('UPDATE card_blocks SET issuer_release = $2 WHERE block_id = $1 RETURNING *', [rows[0].block_id, issuerRelease]);
+    const released = upd.rows[0] || rows[0];
+    await publish('pos.fraud.alerts', released.card_masked, { event_type: 'card.unblocked', ...released });
+    res.json(released);
   }));
 
   // ---------- disputes ----------
@@ -297,4 +328,4 @@ function buildApi(publish) {
   return r;
 }
 
-module.exports = { buildApi };
+module.exports = { buildApi, syncBlock };

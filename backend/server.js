@@ -1,6 +1,7 @@
 const express = require('express');
 const sqlite3 = require('sqlite3').verbose();
 const { v4: uuidv4 } = require('uuid');
+const crypto = require('crypto');
 const cors = require('cors');
 const bodyParser = require('body-parser');
 const {
@@ -38,6 +39,15 @@ const TIP_TOLERANCE_PCT = (() => {
 const PREPAID_CARDS = {
   '4000000000000606': { balance_minor: 2500, description: 'Prepaid, available balance 25.00' }
 };
+
+// C1: issuer-side card status. The simulator recognises a card again by a PAN token (HMAC-SHA256
+// of the PAN), never by storing the PAN. Deterministic default key so tokens survive restarts;
+// a lab key, not a secret. Override with PAN_TOKEN_KEY.
+const PAN_TOKEN_KEY = process.env.PAN_TOKEN_KEY || 'pos-sim-dev-pan-token-key';
+function panToken(pan) {
+  return crypto.createHmac('sha256', PAN_TOKEN_KEY).update(pan).digest('hex');
+}
+const BLOCK_DECLINE = { code: '59', reason: 'Card blocked (suspected fraud)' };
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -154,6 +164,36 @@ function initializeDatabase() {
           timestamp TEXT
         )
       `, (err) => {
+        if (err) reject(err);
+      });
+
+      // C1: PAN token per transaction (lets a block be placed from a transaction id), and the
+      // issuer's card blocks keyed by token. At most one active block per token.
+      db.run(`
+        CREATE TABLE IF NOT EXISTS pan_tokens (
+          transaction_id TEXT PRIMARY KEY,
+          token TEXT NOT NULL
+        )
+      `, (err) => {
+        if (err) reject(err);
+      });
+      db.run(`
+        CREATE TABLE IF NOT EXISTS card_blocks (
+          id TEXT PRIMARY KEY,
+          token TEXT NOT NULL,
+          card_masked TEXT NOT NULL,
+          card_brand TEXT,
+          reason TEXT NOT NULL,
+          source TEXT NOT NULL,
+          active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          released_at TEXT,
+          released_by TEXT
+        )
+      `, (err) => {
+        if (err) reject(err);
+      });
+      db.run('CREATE UNIQUE INDEX IF NOT EXISTS ux_card_blocks_active ON card_blocks (token) WHERE active = 1', (err) => {
         if (err) reject(err);
       });
 
@@ -379,12 +419,11 @@ function processPayment(input, res) {
   const cardBrand = getCardBrand(cleanCardNumber);
   const transactionId = uuidv4();
   const timestamp = new Date().toISOString();
+  const token = panToken(cleanCardNumber);
 
-  // Check decline rules
-  db.get(
-    'SELECT * FROM decline_rules WHERE card_pattern = ?',
-    [cleanCardNumber],
-    (err, row) => {
+  // Check decline rules, then the issuer's card status (C1)
+  hostLookup(cleanCardNumber, token,
+    (err, row, block) => {
       if (err) {
         return res.status(500).json({ error: 'Database error' });
       }
@@ -402,12 +441,18 @@ function processPayment(input, res) {
       let status, responseCode, declineReason, authCode;
       let partialMinor = null;
       const requestedMinor = parseAmountMinor(amount);
-      const expired = !row && isCardExpired(exp_date);
+      const expired = !row && !block && isCardExpired(exp_date);
 
       if (row) {
         status = 'DECLINED';
         responseCode = row.response_code;
         declineReason = row.decline_reason;
+        authCode = null;
+      } else if (block) {
+        // C1: an exact-PAN decline rule wins; otherwise a blocked card is declined 59
+        status = 'DECLINED';
+        responseCode = BLOCK_DECLINE.code;
+        declineReason = BLOCK_DECLINE.reason;
         authCode = null;
       } else if (expired) {
         // DEF-005: an exact-PAN decline rule wins; otherwise an expired card is declined 54
@@ -555,6 +600,10 @@ function processPayment(input, res) {
             terminal: cfg
           };
 
+          db.run('INSERT INTO pan_tokens (transaction_id, token) VALUES (?, ?)', [transactionId, token], (errP) => {
+          if (errP) {
+            return res.status(500).json({ error: 'Failed to store PAN token' });
+          }
           db.run('INSERT INTO apdu_traces (transaction_id, fault, trace) VALUES (?, ?, ?)',
             [transactionId, faultName, JSON.stringify(storedTrace)], (errT) => {
               if (errT) {
@@ -633,10 +682,22 @@ function processPayment(input, res) {
                   res.json(body);
                 });
             });
+          });
         }
       );
     }
   );
+}
+
+// Host lookups before the decision: exact-PAN decline rule, then the card's active block (C1)
+function hostLookup(pan, token, cb) {
+  db.get('SELECT * FROM decline_rules WHERE card_pattern = ?', [pan], (err, row) => {
+    if (err) return cb(err);
+    db.get('SELECT * FROM card_blocks WHERE token = ? AND active = 1', [token], (errB, block) => {
+      if (errB) return cb(errB);
+      cb(null, row, block || null);
+    });
+  });
 }
 
 // Decline reasons for fault outcomes (by status first, then by response code)
@@ -1333,10 +1394,105 @@ app.post('/api/tools/emv-decode', (req, res) => {
   res.json(out);
 });
 
+// ---------- C1: issuer card status (blocks) ----------
+// Block a card so the next authorization on it declines 59. Identify the card by a transaction
+// it made (transaction_id: how the risk service, which only sees masked cards, blocks it) or by
+// its PAN (card_number). Responses carry the masked card only, never the PAN or the token.
+const blockOut = (b) => ({
+  block_id: b.id,
+  card_masked: b.card_masked,
+  card_brand: b.card_brand,
+  reason: b.reason,
+  source: b.source,
+  active: b.active === 1,
+  created_at: b.created_at,
+  released_at: b.released_at,
+  released_by: b.released_by
+});
+
+const textField = (v) => (typeof v === 'string' ? v.trim() : '');
+
+app.post('/api/cards/blocks', async (req, res) => {
+  const b = req.body || {};
+  const hasTxn = b.transaction_id !== undefined && b.transaction_id !== null && b.transaction_id !== '';
+  const hasPan = b.card_number !== undefined && b.card_number !== null && b.card_number !== '';
+  if (hasTxn === hasPan) {
+    return res.status(400).json({ error: 'Send exactly one of transaction_id or card_number' });
+  }
+  const reason = textField(b.reason);
+  if (!reason || reason.length > 200) {
+    return res.status(400).json({ error: 'reason is required (1-200 characters)' });
+  }
+  const sourceIn = b.source === undefined || b.source === null ? 'api' : textField(b.source);
+  if (!sourceIn || sourceIn.length > 100) {
+    return res.status(400).json({ error: 'source must be a non-empty string (max 100 characters)' });
+  }
+  try {
+    let token, cardMasked, cardBrand;
+    if (hasTxn) {
+      if (typeof b.transaction_id !== 'string') return res.status(400).json({ error: 'transaction_id must be a string' });
+      const t = await dbGet(
+        'SELECT p.token, t.card_number_masked, t.card_brand FROM pan_tokens p JOIN transactions t ON t.id = p.transaction_id WHERE p.transaction_id = ?',
+        [b.transaction_id]);
+      if (!t) return res.status(404).json({ error: 'Transaction not found' });
+      token = t.token; cardMasked = t.card_number_masked; cardBrand = t.card_brand;
+    } else {
+      const pan = typeof b.card_number === 'string' ? b.card_number.replace(/\s/g, '') : '';
+      if (!/^\d{12,19}$/.test(pan) || !validateLuhn(pan)) {
+        return res.status(400).json({ error: 'Invalid card number (Luhn check failed)' });
+      }
+      token = panToken(pan); cardMasked = maskCardNumber(pan); cardBrand = getCardBrand(pan);
+    }
+    const existing = await dbGet('SELECT id FROM card_blocks WHERE token = ? AND active = 1', [token]);
+    if (existing) {
+      return res.status(409).json({ error: `${cardMasked} already has an active block`, block_id: existing.id });
+    }
+    const id = uuidv4();
+    await dbRun(
+      'INSERT INTO card_blocks (id, token, card_masked, card_brand, reason, source, active, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)',
+      [id, token, cardMasked, cardBrand, reason, sourceIn, new Date().toISOString()]);
+    res.status(201).json(blockOut(await dbGet('SELECT * FROM card_blocks WHERE id = ?', [id])));
+  } catch (e) {
+    if (/UNIQUE/.test(e.message)) return res.status(409).json({ error: 'Card already has an active block' });
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
+app.post('/api/cards/blocks/:id/release', async (req, res) => {
+  const by = textField((req.body || {}).released_by) || 'api';
+  try {
+    const cur = await dbGet('SELECT * FROM card_blocks WHERE id = ?', [req.params.id]);
+    if (!cur) return res.status(404).json({ error: 'Block not found' });
+    if (cur.active !== 1) return res.status(409).json({ error: 'Block already released' });
+    await dbRun('UPDATE card_blocks SET active = 0, released_at = ?, released_by = ? WHERE id = ? AND active = 1',
+      [new Date().toISOString(), by.slice(0, 100), req.params.id]);
+    res.json(blockOut(await dbGet('SELECT * FROM card_blocks WHERE id = ?', [req.params.id])));
+  } catch (e) {
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
+app.get('/api/cards/blocks', async (req, res) => {
+  const a = req.query.active;
+  if (a !== undefined && a !== 'true' && a !== 'false') {
+    return res.status(400).json({ error: 'active must be true or false' });
+  }
+  try {
+    const rows = a === undefined
+      ? await dbAll('SELECT * FROM card_blocks ORDER BY created_at DESC', [])
+      : await dbAll('SELECT * FROM card_blocks WHERE active = ? ORDER BY created_at DESC', [a === 'true' ? 1 : 0]);
+    res.json({ blocks: rows.map(blockOut) });
+  } catch (e) {
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
 // Reset database
 app.post('/api/admin/reset', (req, res) => {
   terminalConfig.reset();
   db.run('DELETE FROM apdu_traces');
+  db.run('DELETE FROM card_blocks');
+  db.run('DELETE FROM pan_tokens');
   db.run('DELETE FROM order_tenders');
   db.run('DELETE FROM orders');
   db.run('DELETE FROM captures');
@@ -1377,7 +1533,10 @@ initializeDatabase().then(() => {
   console.log('  GET  /api/orders/:id                  - Order with its tenders and balance due');
   console.log('  POST /api/orders/:id/void             - Void an unpaid order (0400 per approved card tender)');
   console.log('  GET  /api/transactions/:id/apdu-trace - Card/terminal APDU trace, TVR/TSI/CVM/CID explained');
-  console.log('  GET  /api/transactions/:id/device-log - Trace as a logcat (threadtime) device log\n');
+  console.log('  GET  /api/transactions/:id/device-log - Trace as a logcat (threadtime) device log');
+  console.log('  POST /api/cards/blocks                - Block a card {transaction_id | card_number, reason}: next auth declines 59');
+  console.log('  POST /api/cards/blocks/:id/release    - Release a card block');
+  console.log('  GET  /api/cards/blocks                - Card blocks (masked; ?active=true|false)\n');
   console.log('🧰 SUPPORT TOOLS:');
   console.log('  GET  /api/faults                      - Fault catalogue (opt-in "fault" on /process)');
   console.log('  POST /api/tools/emv-decode            - Decode TVR/TSI/CVM/CID/SW/TLV/DE55/APDU log');

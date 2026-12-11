@@ -66,6 +66,14 @@
     {
       "key": "voidOrderId",
       "value": ""
+    },
+    {
+      "key": "c1TxnId",
+      "value": ""
+    },
+    {
+      "key": "c1BlockId",
+      "value": ""
     }
   ],
   "item": [
@@ -3056,6 +3064,333 @@
                   "const b = pm.response.json();",
                   "pm.test('HTTP 200, VOIDED', () => { pm.response.to.have.status(200); pm.expect(b.order.status).to.eql('VOIDED'); });",
                   "pm.test('one 0400 for 30.00', () => { pm.expect(b.reversals.length).to.eql(1); pm.expect(b.reversals[0].iso8583.mti).to.eql('0400'); pm.expect(b.reversals[0].iso8583.fields['4'].value).to.eql('000000003000'); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "6 Card blocks (C1)",
+      "description": "Runs once per Newman run. Issuer-side card status: a card blocked by transaction_id declines 59 (DE39 59, no DE38, 8A 3539) until the block is released. Uses Visa 4242424242424242, which no other folder uses.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.info.iteration > 0) { pm.execution.skipRequest(); }"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "Sale Visa 4242 before the block -> 00",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"card_number\": \"4242424242424242\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": 18.25 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200, APPROVED 00', () => { pm.response.to.have.status(200); pm.expect(b.response_code).to.eql('00'); });",
+                  "pm.collectionVariables.set('c1TxnId', b.transaction_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Block the card by transaction_id -> 201",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/cards/blocks",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "cards",
+                "blocks"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"transaction_id\": \"{{c1TxnId}}\", \"reason\": \"Newman C1\", \"source\": \"newman\" }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 201, active, masked card', () => { pm.response.to.have.status(201); pm.expect(b.active).to.eql(true); pm.expect(b.card_masked).to.eql('•••• 4242'); });",
+                  "pm.test('no PAN token in the response', () => pm.expect(b).to.not.have.property('token'));",
+                  "pm.test('no full PAN 4242424242424242 in the response', () => pm.expect(pm.response.text()).to.not.include('4242424242424242'));",
+                  "pm.collectionVariables.set('c1BlockId', b.block_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Sale on the blocked card -> DECLINED 59",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"card_number\": \"4242424242424242\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": 18.25 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200, DECLINED 59, no auth code', () => { pm.response.to.have.status(200); pm.expect(b.status).to.eql('DECLINED'); pm.expect(b.response_code).to.eql('59'); pm.expect(b.auth_code).to.eql(null); });",
+                  "pm.test('0110 DE39 59, no DE38', () => { pm.expect(b.iso8583_response.fields['39'].value).to.eql('59'); pm.expect(b.iso8583_response.fields).to.not.have.property('38'); });",
+                  "pm.test('tag 8A = \"59\" (3539)', () => pm.expect(b.emv.tags['8A'].value).to.eql('3539'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Block the same card again -> 409",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/cards/blocks",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "cards",
+                "blocks"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"card_number\": \"4242424242424242\", \"reason\": \"again\" }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 409 with the active block id', () => { pm.response.to.have.status(409); pm.expect(pm.response.json().block_id).to.eql(pm.collectionVariables.get('c1BlockId')); });",
+                  "pm.test('no full PAN 4242424242424242 in the response', () => pm.expect(pm.response.text()).to.not.include('4242424242424242'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Release the block -> 200",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/cards/blocks/{{c1BlockId}}/release",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "cards",
+                "blocks",
+                "{{c1BlockId}}",
+                "release"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"released_by\": \"newman\" }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200, inactive, released_by newman', () => { pm.response.to.have.status(200); pm.expect(b.active).to.eql(false); pm.expect(b.released_by).to.eql('newman'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Sale after the release -> 00",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"card_number\": \"4242424242424242\", \"exp_date\": \"{{exp_date}}\", \"cvv\": \"{{cvv}}\", \"amount\": 18.25 }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200, APPROVED 00', () => { pm.response.to.have.status(200); pm.expect(b.response_code).to.eql('00'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Release again -> 409",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/cards/blocks/{{c1BlockId}}/release",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "cards",
+                "blocks",
+                "{{c1BlockId}}",
+                "release"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 409', () => pm.response.to.have.status(409));"
                 ]
               }
             }

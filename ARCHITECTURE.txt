@@ -33,13 +33,17 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
                         order_tenders  id, order_id, seq, tender_type (card | cash), transaction_id UNIQUE,
                                        requested_minor, approved_minor, change_minor, status, response_code
                         decline_rules  card_pattern (exact PAN), response_code, decline_reason
+                        pan_tokens     transaction_id, token (HMAC-SHA256 of the PAN, PAN_TOKEN_KEY)
+                        card_blocks    id, token, card_masked, card_brand, reason, source, active,
+                                       created_at, released_at, released_by (one active per token)
                         PREPAID_CARDS  (constant) 4000000000000606 balance 25.00, for partial approvals
 
   Launcher: START_POS_SIMULATOR.bat -> Start-POS-Simulator.ps1 -> 3 windows
             (scripts/run-backend.ps1, run-ui.ps1, run-tests.ps1). "test" / -RunTests runs the ready suite.
 
   QA lab (lab/, Docker): Kafka, Postgres, Splunk, risk-service :3002, soap-service :3003,
-  Java tests (REST Assured, Cucumber, Selenium). Reads the simulator only through its API.
+  Java tests (REST Assured, Cucumber, Selenium). Talks to the simulator only through its API
+  (reads transactions; the risk service pushes card blocks to /api/cards/blocks).
   See lab/README.md.
 
 =====================================================================================
@@ -65,7 +69,11 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
   POST /orders/:id/tenders             card (any /process options, via processPayment) | cash -> 201
   GET  /orders/:id                     order, tenders, paid_amount, balance_due, change_due, refunded_amount
   POST /orders/:id/void                OPEN/PARTIALLY_PAID -> 0400 per approved card tender, cash RETURNED
-  POST /admin/reset                    clears transactions, refunds, reversals, captures, orders
+  POST /cards/blocks                   {transaction_id | card_number, reason, source?} -> 201; 409 active
+  POST /cards/blocks/:id/release       {released_by?} -> 200; 409 released; 404 unknown
+  GET  /cards/blocks?active=           masked cards only (no PAN, no token)
+  POST /admin/reset                    clears transactions, refunds, reversals, captures, orders,
+                                       card blocks, PAN tokens
 
 =====================================================================================
 3. AUTHORIZATION FLOW  (POST /transactions/process)
@@ -161,6 +169,10 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
             cash change_due. Void (unpaid orders only) reverses each approved card tender (0400).
             Direct reversal/refund of a tender of an unpaid order: 422 "void the order"; of a PAID
             order: refund allowed, reversal 422 "refund it instead".
+  Card blocks (C1): exact-PAN decline rule -> active block -> DECLINED 59 "Card blocked
+            (suspected fraud)" -> expiry 54 -> prepaid -> approve. No DE38, 8A 3539, AAC; default
+            response keys. The lab risk service pushes blocks/releases (lab/risk/issuer.js) and
+            records issuer_sync / issuer_release; BLOCKED_CARD_ACTIVITY remains the detective control.
   Capture, tenders and order voids share the same lock.
   Both run through one in-process lock, so concurrent requests can't both pass the checks.
 
