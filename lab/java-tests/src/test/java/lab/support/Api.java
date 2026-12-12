@@ -21,6 +21,39 @@ public final class Api {
     /** Unique suffix so each run's merchants/records are easy to find. */
     public static final String RUN = UUID.randomUUID().toString().substring(0, 5).toUpperCase();
 
+    private static volatile String testExp;
+
+    /**
+     * Test-card expiry (MM/YY) from the simulator's GET /health -> test_card_exp (the TEST_EXP
+     * rule: TEST_EXP env, else December of year + 2). Read once per run; no fallback, so an old or
+     * stopped simulator fails loudly instead of every approval declining 54 later.
+     */
+    public static String testExp() {
+        if (testExp == null) {
+            synchronized (Api.class) {
+                if (testExp == null) {
+                    String exp = given().spec(pos()).when().get("/health")
+                            .then().statusCode(200).extract().path("test_card_exp");
+                    if (exp == null || !exp.matches("(0[1-9]|1[0-2])/\\d{2}")) {
+                        throw new IllegalStateException("simulator /health has no test_card_exp: restart it on the current code");
+                    }
+                    testExp = exp;
+                }
+            }
+        }
+        return testExp;
+    }
+
+    /** Two-digit year of the test-card expiry, e.g. "28". */
+    public static String testExpYear() {
+        return testExp().substring(3);
+    }
+
+    /** Test-card expiry as ISO 8583 DE14 (YYMM), e.g. "2812". */
+    public static String testExpDe14() {
+        return testExp().substring(3) + testExp().substring(0, 2);
+    }
+
     public static RequestSpecification pos() {
         return new RequestSpecBuilder()
                 .setBaseUri(Config.POS_API)
@@ -43,7 +76,7 @@ public final class Api {
     public static Map<String, Object> payment(String card, Object amount, String merchant) {
         Map<String, Object> body = new HashMap<>();
         body.put("card_number", card);
-        body.put("exp_date", "12/28");
+        body.put("exp_date", testExp());
         body.put("cvv", "123");
         body.put("amount", amount);
         body.put("merchant_id", merchant);

@@ -53,7 +53,7 @@ class SoapServiceTest {
 
     private static final String[] AUTH = {
             "2", "4111111111111111", "3", "000000", "4", "000000001999", "11", "000123",
-            "14", "2812", "41", "TERM0001", "42", "SOAP-" + Api.RUN, "49", "840"};
+            "14", Api.testExpDe14(), "41", "TERM0001", "42", "SOAP-" + Api.RUN, "49", "840"};
 
     @Test
     @DisplayName("WSDL is published with all five operations")
@@ -107,7 +107,7 @@ class SoapServiceTest {
     @Test
     @DisplayName("AuthorizeIso: decline is carried in DE39 of the packed 0110")
     void authorizeDeclineSetsDe39() {
-        String request = pack("0100", "2", "4000000000000002", "4", "000000002000", "14", "2812");
+        String request = pack("0100", "2", "4000000000000002", "4", "000000002000", "14", Api.testExpDe14());
         String response = soap("AuthorizeIso", "<cs:AuthorizeIso><cs:Packed>" + request + "</cs:Packed></cs:AuthorizeIso>")
                 .then().statusCode(200)
                 .body("Envelope.Body.AuthorizeIsoResponse.ResponseCode", equalTo("51"))

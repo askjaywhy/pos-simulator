@@ -21,7 +21,7 @@
 
 const https = require('https');
 const { Pool } = require('pg');
-const { sleep } = require('./common');
+const { sleep, testCardExp } = require('./common');
 
 const POS_API = process.env.POS_API || 'http://host.docker.internal:3001/api';
 const RISK_API = process.env.RISK_API || 'http://localhost:3002/api';
@@ -95,8 +95,9 @@ async function sim(method, path, body) {
   return res.json();
 }
 
+let EXP; // test-card expiry from the simulator (TEST_EXP rule), read in main()
 const sale = (amount, extra = {}) => sim('POST', '/transactions/process', {
-  card_number: '4111111111111111', exp_date: '12/28', cvv: '123', amount: Number(amount),
+  card_number: '4111111111111111', exp_date: EXP, cvv: '123', amount: Number(amount),
   merchant_id: 'VERIFY-01', description: 'pipeline verify', ...extra,
 });
 
@@ -243,6 +244,8 @@ async function scenarioSettlement() {
 
 async function main() {
   console.log('verify v6 (sale, refund, reversal, pre-auth capture, partial approval, batch settlement; Splunk parses _raw, latest by seq)');
+  EXP = await testCardExp(POS_API);
+  console.log(`test-card expiry ${EXP} (from the simulator)`);
   await scenarioSale();
   await scenarioReversal();
   await scenarioPreauth();

@@ -95,7 +95,7 @@
   "item": [
     {
       "name": "0 Setup",
-      "description": "Health check and a clean terminal profile. Runs on every iteration (cheap).",
+      "description": "Health check (also reads the test-card expiry into {{exp_date}}) and a clean terminal profile. Runs on every iteration (cheap).",
       "item": [
         {
           "name": "Health",
@@ -119,7 +119,15 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
-                  "pm.test('status healthy', () => pm.expect(pm.response.json().status).to.eql('healthy'));"
+                  "pm.test('status healthy', () => pm.expect(pm.response.json().status).to.eql('healthy'));",
+                  "// Test-card expiry from the simulator (TEST_EXP rule): every card request uses {{exp_date}}",
+                  "const exp = pm.response.json().test_card_exp;",
+                  "pm.test('test_card_exp is MM/YY', () => pm.expect(exp).to.match(/^(0[1-9]|1[0-2])\\/\\d{2}$/));",
+                  "pm.test('test_card_exp is not expired', () => {",
+                  "  const now = new Date(); const [mm, yy] = exp.split('/').map(Number);",
+                  "  pm.expect((2000 + yy) * 12 + mm).to.be.at.least(now.getUTCFullYear() * 12 + now.getUTCMonth() + 1);",
+                  "});",
+                  "if (exp) pm.environment.set('exp_date', exp);"
                 ]
               }
             }

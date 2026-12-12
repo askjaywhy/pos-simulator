@@ -76,4 +76,14 @@ async function retry(fn, { tries = 30, delayMs = 2000, label = 'operation', serv
   throw lastErr;
 }
 
-module.exports = { RESPONSE_TEXT, sleep, log, toIsoUtc, toEvent, retry };
+// Test-card expiry from the simulator (GET /health -> test_card_exp, the TEST_EXP rule).
+// No fallback on purpose: a missing value means the simulator is down or out of date.
+async function testCardExp(posApi) {
+  const res = await fetch(`${posApi}/health`);
+  if (!res.ok) throw new Error(`simulator /health returned HTTP ${res.status}: is it running on :3001?`);
+  const exp = (await res.json()).test_card_exp;
+  if (!/^(0[1-9]|1[0-2])\/\d{2}$/.test(exp || '')) throw new Error('simulator /health has no test_card_exp: restart it on the current code');
+  return exp;
+}
+
+module.exports = { RESPONSE_TEXT, sleep, log, toIsoUtc, toEvent, retry, testCardExp };

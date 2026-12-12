@@ -54,8 +54,8 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
 2. API (/api)
 =====================================================================================
 
-  GET  /health                         {status, timestamp}
-  GET  /test-cards                     6 cards, exp 12/28
+  GET  /health                         {status, timestamp, test_card_exp}
+  GET  /test-cards                     6 cards, exp = TEST_EXP rule (Dec of year + 2)
   GET  /emv-tags                       tag dictionary
   GET  /iso8583-fields                 field dictionary
   GET  /field55/inspect?scheme=        sample 0100 + DE55 for visa|mastercard|amex|discover
@@ -197,7 +197,7 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
   Both run through one in-process lock, so concurrent requests can't both pass the checks.
 
 =====================================================================================
-7. TEST CARDS  (exp 12/28, CVV 123)
+7. TEST CARDS  (exp Dec of year + 2 or TEST_EXP; 12/28 during 2026; CVV 123)
 =====================================================================================
 
   •••• 1111  Visa        00        •••• 0002  Visa  51 Insufficient Funds

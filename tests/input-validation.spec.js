@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { TEST_EXP } from './support/cards.js';
+import { TEST_EXP, TEST_EXP_YY } from './support/cards.js';
 
 // DEF-004 / DEF-006 regression: the API rejects bad expiry months and bad amounts with HTTP 400.
 // The UI blocks most of these in the browser; these tests hit the API directly.
@@ -45,8 +45,10 @@ test.describe('Expiry month validation (DEF-004)', () => {
     });
   }
 
-  for (const exp of ['01/28', '12/28']) {
-    test(`expiry ${exp} is accepted`, async ({ request }) => {
+  // January and December of the test-card year (rolling, see backend/test-expiry.js): a fixed
+  // '01/28' would start failing in Feb 2028.
+  for (const exp of [`01/${TEST_EXP_YY}`, `12/${TEST_EXP_YY}`]) {
+    test(`expiry ${exp} (test-card year) is accepted`, async ({ request }) => {
       const res = await pay(request, { exp_date: exp });
       expect(res.status()).toBe(200);
       expect((await res.json()).status).toBe('APPROVED');

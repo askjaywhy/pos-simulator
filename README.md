@@ -84,7 +84,7 @@ Navigate to: **http://localhost:3000**
 
 ### Step 5: Test a Transaction
 1. Enter test card: `4111 1111 1111 1111`
-2. Exp: `12/28`
+2. Exp: `12/28` (the test-card expiry is December of the current year + 2; `GET /api/health` shows it as `test_card_exp`)
 3. CVV: `123`
 4. Amount: `99.99`
 5. Click **PROCESS TRANSACTION**
@@ -430,8 +430,20 @@ backend to pin "now" to any Date-parsable value; invalid values are ignored.
 $env:SIM_NOW = '2028-12-31T23:59:59Z'; node server.js   # logs "SIM_NOW set: ..."
 Remove-Item Env:SIM_NOW                                  # back to the real clock
 ```
-The test cards expire `12/28`; from Jan 2029 they decline 54 unless `SIM_NOW` is set. The
-test suites assume `SIM_NOW` is unset.
+The test suites assume `SIM_NOW` is unset.
+
+### Test-Card Expiry (`TEST_EXP`)
+The test cards' expiry is one rule (`backend/test-expiry.js`): **December of the current UTC year + 2**
+(`12/28` during 2026, `12/29` during 2027, …), so they never expire under the suites. Set
+`TEST_EXP=MM/YY` to pin it instead (set it for the backend **and** the test run, or for neither;
+`test-expiry.spec.js` checks they agree). The backend banner logs the value and its source;
+`GET /api/health` returns it as `test_card_exp` and `GET /api/test-cards` uses it.
+- Playwright reads it from `tests/support/cards.js` (`TEST_EXP`, same module).
+- Newman's `0 Setup → Health` copies `test_card_exp` into `{{exp_date}}`.
+- The lab (`traffic`, `verify`, `fraud-scenarios`) and the Java tests (`Api.testExp()`) read it from
+  `/health` at start; there is no fallback, so an old simulator fails loudly.
+- The rule uses the real clock, not `SIM_NOW`: `SIM_NOW=2099-01-01T00:00:00Z` still expires every
+  test card (the Jenkins red build and the A6 triage drill).
 
 ### Get Transaction EMV Data
 ```bash
@@ -648,5 +660,5 @@ Test/Development Use Only - Do not use with real card data
 ---
 
 **Version:** 1.0.0  
-**Last Updated:** 2026-12-10  
+**Last Updated:** 2026-12-11  
 **Status:** Test/development tool. See the [defect log](lab/java-tests/DEFECTS.md)

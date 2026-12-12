@@ -7,6 +7,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Map;
@@ -296,8 +297,13 @@ class SimulatorApiTest {
                 .body("error", equalTo("Invalid expiration month (01-12)"));
     }
 
+    /** January and December of the test-card year (rolling): a fixed 01/28 would fail from Feb 2028. */
+    static java.util.stream.Stream<String> validExpiries() {
+        return java.util.stream.Stream.of("01/" + Api.testExpYear(), "12/" + Api.testExpYear());
+    }
+
     @ParameterizedTest(name = "expiry {0} is accepted (DEF-004)")
-    @ValueSource(strings = {"01/28", "12/28"})
+    @MethodSource("validExpiries")
     void validExpiryMonthAccepted(String exp) {
         Map<String, Object> body = Api.payment(Cards.VISA, 10.00, MERCHANT);
         body.put("exp_date", exp);

@@ -10,6 +10,7 @@ const {
   retrievalRef, buildReconciliation, buildReconciliationResponse
 } = require('./emv-iso8583');
 const { buildClearingFile } = require('./clearing-file');
+const { testCardExpiryInfo } = require('./test-expiry');
 const { FAULTS, listFaults, buildTrace, TTQ, TERMINAL_ERRORS } = require('./apdu-trace');
 const decoder = require('./emv-decoder');
 const terminalConfig = require('./terminal-config');
@@ -331,21 +332,26 @@ function maskCardNumber(cardNumber) {
   return '•••• ' + cardNumber.slice(-4);
 }
 
-// Test cards for reference
+// Test cards for reference. Expiry: TEST_EXP env, else rolling December of (year + 2);
+// see test-expiry.js. Fixed at startup, like the rest of the in-memory state.
+const TEST_EXP_INFO = testCardExpiryInfo();
+const TEST_EXP = TEST_EXP_INFO.exp;
 const TEST_CARDS = [
-  { number: '4111111111111111', exp: '12/28', cvv: '123', status: 'APPROVED', brand: 'VISA' },
-  { number: '5555555555554444', exp: '12/28', cvv: '123', status: 'APPROVED', brand: 'MASTERCARD' },
-  { number: '378282246310005', exp: '12/28', cvv: '123', status: 'APPROVED', brand: 'AMEX' },
-  { number: '6011111111111117', exp: '12/28', cvv: '123', status: 'APPROVED', brand: 'DISCOVER' },
-  { number: '4000000000000002', exp: '12/28', cvv: '123', status: 'DECLINED', reason: 'Insufficient Funds' },
-  { number: '4000000000009987', exp: '12/28', cvv: '123', status: 'DECLINED', reason: 'Lost Card' }
+  { number: '4111111111111111', exp: TEST_EXP, cvv: '123', status: 'APPROVED', brand: 'VISA' },
+  { number: '5555555555554444', exp: TEST_EXP, cvv: '123', status: 'APPROVED', brand: 'MASTERCARD' },
+  { number: '378282246310005', exp: TEST_EXP, cvv: '123', status: 'APPROVED', brand: 'AMEX' },
+  { number: '6011111111111117', exp: TEST_EXP, cvv: '123', status: 'APPROVED', brand: 'DISCOVER' },
+  { number: '4000000000000002', exp: TEST_EXP, cvv: '123', status: 'DECLINED', reason: 'Insufficient Funds' },
+  { number: '4000000000009987', exp: TEST_EXP, cvv: '123', status: 'DECLINED', reason: 'Lost Card' }
 ];
 
 // Routes
 
 // Health check
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'healthy', timestamp: new Date().toISOString() });
+  // test_card_exp: the test-card expiry (TEST_EXP rule), for clients that can't import
+  // backend/test-expiry.js (Newman, the lab, the Java tests). No PANs here, unlike /test-cards.
+  res.json({ status: 'healthy', timestamp: new Date().toISOString(), test_card_exp: TEST_EXP });
 });
 
 // Get test cards
@@ -1826,6 +1832,7 @@ initializeDatabase().then(() => {
 
   app.listen(PORT, () => {
     // Server started
+    console.log(`  Test-card expiry: ${TEST_EXP} (${TEST_EXP_INFO.source}${TEST_EXP_INFO.ignored ? `; ignored invalid TEST_EXP "${TEST_EXP_INFO.ignored}"` : ''})`);
     if (process.env.SIM_NOW) {
       console.log(`  SIM_NOW set: authorization date pinned to ${simNow().toISOString()}`);
     }

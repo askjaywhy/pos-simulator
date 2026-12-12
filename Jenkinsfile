@@ -5,7 +5,8 @@
 // repo https://github.com/askjaywhy/pos-simulator.git, branch main, script path Jenkinsfile.
 //
 // SIM_NOW (build parameter) pins the simulator clock. Leave it empty for a normal (green) build.
-// Set it to 2029-02-01T00:00:00Z to make a deliberate red build: the test cards expire 12/28,
+// Set it to 2099-01-01T00:00:00Z to make a deliberate red build: the test cards expire in
+// December of (year + 2) (TEST_EXP rule, backend/test-expiry.js, computed from the real clock),
 // so every approval row fails with DE39 54 while declines and negatives still pass.
 pipeline {
   agent any

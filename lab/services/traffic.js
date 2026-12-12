@@ -3,7 +3,7 @@
 //   COUNT  = number of transactions (default 100)
 //   TPS    = transactions per second (default 2)
 
-const { sleep, log } = require('./common');
+const { sleep, log, testCardExp } = require('./common');
 
 const SERVICE = 'traffic';
 const POS_API = process.env.POS_API || 'http://host.docker.internal:3001/api';
@@ -43,7 +43,7 @@ function pickAmount() {
 async function sendOne(i) {
   const body = {
     card_number: pickCard(),
-    exp_date: '12/28',
+    exp_date: EXP,
     cvv: '123',
     amount: pickAmount(),
     merchant_id: MERCHANTS[Math.floor(Math.random() * MERCHANTS.length)],
@@ -58,8 +58,16 @@ async function sendOne(i) {
   return { http: res.status, status: out.status, code: out.response_code };
 }
 
+let EXP; // test-card expiry from the simulator (TEST_EXP rule)
+
 async function main() {
-  log(SERVICE, 'starting', { POS_API, COUNT, TPS });
+  try {
+    EXP = await testCardExp(POS_API);
+  } catch (err) {
+    log(SERVICE, 'cannot read the test-card expiry', { error: err.message });
+    process.exit(1);
+  }
+  log(SERVICE, 'starting', { POS_API, COUNT, TPS, exp: EXP });
   const tally = {};
   for (let i = 1; i <= COUNT; i++) {
     try {

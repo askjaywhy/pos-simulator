@@ -39,4 +39,5 @@ In the Postman app: Import the collection and environment, select **POS local**,
 
 - Never leaves the terminal profile changed (Setup and Teardown both restore it), so `test:ready` and `SimulatorApiTest` are unaffected.
 - No faults and no `entry_mode` fallback/swipe: their statuses would reach the lab producer.
-- `SIM_NOW` must be unset. Pinning it past 12/28 makes every approval fail with DE39 54 (that's the deliberate red build in the Jenkinsfile).
+- `SIM_NOW` must be unset. Pinning it to 2099 makes every approval fail with DE39 54 (that's the deliberate red build in the Jenkinsfile).
+- `{{exp_date}}` is set by `0 Setup → Health` from the simulator's `test_card_exp` (TEST_EXP rule); the `12/28` in `POS-local.postman_environment.json` is only a fallback.

@@ -142,8 +142,10 @@ Message model (2026-11-11, spec `message-model`): 0100 adds DE3/41/42; `iso8583_
 and sets REVERSED; DE49/`5F2A` follow `currency`; DE12/13 local time; STAN sequential.
 
 ## Date-dependent behavior
-- Test-card expiry is the shared constant `tests/support/cards.js` → `TEST_EXP` (`12/28`).
-  Never hard-code an expiry in a spec.
+- Test-card expiry: one rule in `backend/test-expiry.js` (TEST_EXP env, else Dec of year + 2,
+  real clock). Specs import `TEST_EXP` / `TEST_EXP_YY` from `tests/support/cards.js`; the lab,
+  Newman and Java read `/health` → `test_card_exp`. Never hard-code an expiry (not even an
+  "accepted" boundary like 01/28) in a spec.
 - The backend's "now" can be pinned with the `SIM_NOW` env var. Tests assume it is unset.
 - Deliberately invalid dates (`1228`, `00/28`, `13/28`, `01/20`) are test data — don't "fix" them.
 

@@ -29,8 +29,10 @@ async function http(base, path, method = 'GET', body) {
 }
 const risk = (p, m, b) => http(RISK_API, p, m, b);
 
+let EXP; // test-card expiry from the simulator's /health (TEST_EXP rule), read in main()
+
 async function pay(card, amount, merchant) {
-  const r = await http(POS_API, '/transactions/process', 'POST', { card_number: card, exp_date: '12/28', cvv: '123', amount, merchant_id: merchant, description: `scenario ${RUN}` });
+  const r = await http(POS_API, '/transactions/process', 'POST', { card_number: card, exp_date: EXP, cvv: '123', amount, merchant_id: merchant, description: `scenario ${RUN}` });
   if (r.status !== 200) throw new Error(`simulator HTTP ${r.status}: ${JSON.stringify(r.data)}`);
   return r.data;
 }
@@ -63,6 +65,11 @@ async function fileWhenLoaded(body) {
 
 async function main() {
   console.log(`fraud-scenarios run ${RUN}\n`);
+  const simHealth = await http(POS_API, '/health');
+  EXP = simHealth.data.test_card_exp;
+  if (simHealth.status !== 200 || !/^(0[1-9]|1[0-2])\/\d{2}$/.test(EXP || '')) {
+    throw new Error(`simulator /health gave no test_card_exp (HTTP ${simHealth.status}): is it running on the current code?`);
+  }
   const health = await risk('/health');
   if (health.status !== 200) throw new Error(`risk-service not healthy (HTTP ${health.status}) — is it running?`);
   const rules = Object.fromEntries((await risk('/fraud/rules')).data.rules.map((r) => [r.rule_id, r]));
