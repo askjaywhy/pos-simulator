@@ -1,5 +1,5 @@
 POS SIMULATOR - ARCHITECTURE
-Updated 2026-12-09 (HEAD 18e7db7 + pre-auth/tip). Source of truth: backend/server.js, backend/emv-iso8583.js.
+Updated 2026-12-12 (HEAD ea16c76 + Splunk settlement panels). Source of truth: backend/server.js, backend/emv-iso8583.js.
 Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable number are fixed samples.
 
 =====================================================================================

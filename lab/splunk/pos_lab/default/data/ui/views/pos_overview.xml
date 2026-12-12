@@ -1,6 +1,6 @@
 <form version="1.1" theme="dark">
   <label>POS Transaction Monitor</label>
-  <description>Card transactions from the POS simulator, streamed through Kafka (sourcetype pos:transaction)</description>
+  <description>Card transactions from the POS simulator, streamed through Kafka (sourcetype pos:transaction) and closed batches (sourcetype pos:settlement, event v3)</description>
   <fieldset submitButton="false" autoRun="true">
     <input type="time" token="t">
       <label>Time range</label>
@@ -116,10 +116,57 @@
 
   <row>
     <panel>
+      <title>Batches closed (all merchants)</title>
+      <single>
+        <search>
+          <query>sourcetype="pos:settlement" | dedup batch_id | stats count</query>
+          <earliest>$t.earliest$</earliest><latest>$t.latest$</latest>
+        </search>
+      </single>
+    </panel>
+    <panel>
+      <title>Net settled, USD ($)</title>
+      <single>
+        <search>
+          <query>sourcetype="pos:settlement" | dedup batch_id | spath path=currency_totals{} output=ct | mvexpand ct | spath input=ct | search currency="USD" | stats sum(net_amount) as net | eval net=round(coalesce(net,0),2)</query>
+          <earliest>$t.earliest$</earliest><latest>$t.latest$</latest>
+        </search>
+        <option name="unit">$</option>
+        <option name="unitPosition">before</option>
+      </single>
+    </panel>
+    <panel>
+      <title>Approved transactions: settled vs open (brand filter applies)</title>
+      <chart>
+        <search>
+          <query>sourcetype="pos:transaction" card_brand="$brand$" | dedup transaction_id sortby -seq | search status IN ("APPROVED","CAPTURED") | eval settlement=if(isnull(batch_id) OR batch_id="" OR batch_id="null","open (not in a batch)","settled") | stats count by settlement</query>
+          <earliest>$t.earliest$</earliest><latest>$t.latest$</latest>
+        </search>
+        <option name="charting.chart">pie</option>
+        <option name="charting.fieldColors">{"settled":0x53a051,"open (not in a batch)":0xf8be34}</option>
+      </chart>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <title>Settled batches (event v3, sourcetype pos:settlement)</title>
+      <table>
+        <search>
+          <query>sourcetype="pos:settlement" | dedup batch_id | spath path=currency_totals{} output=ct | mvexpand ct | spath input=ct | eval closed=strftime(_time,"%Y-%m-%d %H:%M:%S") | table closed merchant_id batch_no item_count currency sale_count sale_amount refund_count refund_amount net_amount batch_id | sort - closed</query>
+          <earliest>$t.earliest$</earliest><latest>$t.latest$</latest>
+        </search>
+        <option name="count">10</option>
+      </table>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
       <title>Latest transactions</title>
       <table>
         <search>
-          <query>sourcetype="pos:transaction" card_brand="$brand$" | dedup transaction_id sortby -seq | table _time transaction_id seq card_masked card_brand amount captured_amount refunded_amount merchant_id status response_code response_text auth_code mti kafka_partition kafka_offset | head 25</query>
+          <query>sourcetype="pos:transaction" card_brand="$brand$" | dedup transaction_id sortby -seq | table _time transaction_id seq card_masked card_brand amount captured_amount refunded_amount merchant_id status response_code response_text auth_code mti batch_no refunds_settled_amount kafka_partition kafka_offset | head 25</query>
           <earliest>$t.earliest$</earliest><latest>$t.latest$</latest>
         </search>
         <option name="count">10</option>
