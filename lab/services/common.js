@@ -36,12 +36,15 @@ function toIsoUtc(ts) {
 // card.transaction.updated on a later change; seq counts versions per transaction (1, 2, ...);
 // amount stays the original sale / authorized amount, and captured_amount / tip_amount /
 // refunded_amount carry what changed after authorization.
-function toEvent(row, { seq = 1, eventType = 'card.transaction', money = {} } = {}) {
+// event_version 3 (additive over v2): batch_id / batch_no / settled_at name the batch that
+// settled the sale or capture (null until then); refunds_settled_amount is the total of this
+// transaction's refunds that are in a closed batch.
+function toEvent(row, { seq = 1, eventType = 'card.transaction', money = {}, settle = {} } = {}) {
   const iso = row.iso8583_message || {};
   const n = (v) => (v === undefined || v === null || v === '' ? null : Number(v));
   return {
     event_type: eventType,
-    event_version: 2,
+    event_version: 3,
     seq,
     transaction_id: row.id,
     txn_time: toIsoUtc(row.timestamp),
@@ -58,6 +61,37 @@ function toEvent(row, { seq = 1, eventType = 'card.transaction', money = {} } = 
     response_text: RESPONSE_TEXT[row.response_code] || (row.response_code ? 'Unknown' : 'No host response'),
     auth_code: row.auth_code || null,
     mti: iso.mti || null,
+    batch_id: settle.batch_id || null,
+    batch_no: settle.batch_no ?? null,
+    settled_at: settle.settled_at || null,
+    refunds_settled_amount: n(settle.refunds_settled_amount) || 0,
+    published_at: new Date().toISOString(),
+  };
+}
+
+// A closed batch from GET /api/batches/:id, published once to pos.settlements (key = merchant).
+// Items carry no card data beyond the brand; amounts are in major units.
+function toSettlementEvent(b) {
+  return {
+    event_type: 'settlement.batch.closed',
+    event_version: 3,
+    batch_id: b.batch_id,
+    batch_no: b.batch_no,
+    merchant_id: b.merchant_id,
+    terminal_id: b.terminal_id,
+    closed_at: b.closed_at,
+    event_time: b.closed_at,
+    item_count: b.item_count,
+    currency_totals: b.currency_totals || [],
+    items: (b.items || []).map((i) => ({
+      item_type: i.item_type,
+      ref_id: i.ref_id,
+      transaction_id: i.transaction_id,
+      card_brand: i.card_brand || null,
+      currency: i.currency,
+      amount: i.amount !== undefined ? Number(i.amount) : Number(i.amount_minor) / 100,
+      item_time: i.item_time ? toIsoUtc(i.item_time) : null,
+    })),
     published_at: new Date().toISOString(),
   };
 }
@@ -86,4 +120,4 @@ async function testCardExp(posApi) {
   return exp;
 }
 
-module.exports = { RESPONSE_TEXT, sleep, log, toIsoUtc, toEvent, retry, testCardExp };
+module.exports = { RESPONSE_TEXT, sleep, log, toIsoUtc, toEvent, toSettlementEvent, retry, testCardExp };

@@ -8,7 +8,7 @@ The [`lab/`](lab/) folder turns the simulator into an end-to-end payments QA env
 
 | Area | What it does | Tests |
 |---|---|---|
-| **Event pipeline** | Transactions stream through **Kafka** (keyed by card) to separate **Postgres** and **Splunk** consumer groups, with at-least-once, idempotent delivery | Source-to-target reconciliation (`verify`): 41 checks across sale, refund, reversal, pre-auth capture, partial approval and batch settlement (host batch ↔ Postgres ↔ clearing file); crash-recovery test with no loss or duplicates |
+| **Event pipeline** | Transactions stream through **Kafka** (keyed by card) to separate **Postgres** and **Splunk** consumer groups, with at-least-once, idempotent delivery | Source-to-target reconciliation (`verify`): 51 checks across sale, refund, reversal, pre-auth capture, partial approval and batch settlement (host batch ↔ Postgres ↔ clearing file; event v3 carries each closed batch and its items to Postgres and Splunk, and tags settled transactions with `batch_id`); crash-recovery test with no loss or duplicates |
 | **Fraud & chargebacks** | Rules engine (velocity, high amount, lost/stolen auto-block, approvals on blocked cards), card blocks pushed to the authorization host (a blocked card declines 59), analyst review, and the full dispute lifecycle through arbitration with Visa / Mastercard / Amex / Discover reason codes | `fraud-scenarios`: 44 checks + 18 unit tests |
 | **Java test suite** | **REST Assured** API and JSON Schema contract tests, **Cucumber** BDD chargeback scenarios, **Selenium** Page Object UI tests verified against the API, plus SOAP service tests | 108 tests, all passing |
 | **Monitoring** | Splunk dashboards for approval rate, declines by DE39, fraud alerts, rule precision and chargeback outcomes | SQL data-quality checks |
@@ -325,6 +325,9 @@ GET  /api/batches/{id}/clearing-file     # text/plain, POSSIM-CLR v1
   lock as refunds, reversals, captures and tenders.
 - **After a close:** reversing a settled sale → 422 `Transaction is settled (batch N); refund it instead`.
   A refund of it works and settles in the next batch as a credit.
+- **Downstream (lab, event v3):** the producer publishes each closed batch to Kafka `pos.settlements`; Postgres
+  keeps `settlement_batches` / `settlement_items`, and each settled transaction gets `batch_id`, `batch_no`,
+  `settled_at` and `refunds_settled_amount`. `verify` scenario E reconciles the batch end to end.
 - **0500 / 0510 per currency** (first messages with a **secondary bitmap**): DE11, 12, 13, 15 (settlement
   date), 41, 42, 50 (settlement currency), 74 / 86 credits (refunds) count / amount, 76 / 88 debits (sales)
   count / amount, 97 net (`C` = due to the merchant, `D` = owed by it). USD example: bitmap
@@ -660,5 +663,5 @@ Test/Development Use Only - Do not use with real card data
 ---
 
 **Version:** 1.0.0  
-**Last Updated:** 2026-12-11  
+**Last Updated:** 2026-12-12  
 **Status:** Test/development tool. See the [defect log](lab/java-tests/DEFECTS.md)

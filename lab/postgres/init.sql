@@ -21,12 +21,46 @@ CREATE TABLE IF NOT EXISTS card_transactions (
     refunded_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
     seq             INT NOT NULL DEFAULT 1,    -- event version from tx-producer; the highest seq wins
     updated_at      TIMESTAMPTZ,               -- set when a later version (seq > 1) is applied
+    batch_id        TEXT,                      -- event v3: batch that settled the sale / capture (NULL = not settled)
+    batch_no        INT,
+    settled_at      TIMESTAMPTZ,
+    refunds_settled_amount NUMERIC(12,2) NOT NULL DEFAULT 0,  -- refunds of this transaction in a closed batch
     loaded_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 -- Existing volumes get the same columns from the idempotent migration in services/sinks.js.
 
 CREATE INDEX IF NOT EXISTS ix_card_txn_time   ON card_transactions (txn_time);
 CREATE INDEX IF NOT EXISTS ix_card_txn_status ON card_transactions (status, response_code);
+CREATE INDEX IF NOT EXISTS ix_card_txn_batch  ON card_transactions (batch_id);
+
+-- Event v3: closed batches from topic pos.settlements (one row per batch, one per settled item).
+-- UNIQUE (item_type, ref_id) mirrors the host's rule that nothing settles twice.
+CREATE TABLE IF NOT EXISTS settlement_batches (
+    batch_id        TEXT PRIMARY KEY,
+    merchant_id     TEXT NOT NULL,
+    terminal_id     TEXT,
+    batch_no        INT NOT NULL,
+    closed_at       TIMESTAMPTZ NOT NULL,
+    item_count      INT NOT NULL,
+    currency_totals JSONB NOT NULL,            -- per currency: sale/refund counts and amounts, net (as the host reported)
+    kafka_partition INT,
+    kafka_offset    BIGINT,
+    loaded_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS settlement_items (
+    batch_id       TEXT NOT NULL REFERENCES settlement_batches (batch_id),
+    item_type      TEXT NOT NULL,              -- sale (debit) | refund (credit)
+    ref_id         TEXT NOT NULL,              -- transaction id for a sale, refund id for a refund
+    transaction_id TEXT NOT NULL,
+    card_brand     TEXT,
+    currency       CHAR(3) NOT NULL,
+    amount         NUMERIC(12,2) NOT NULL,
+    item_time      TIMESTAMPTZ,
+    UNIQUE (item_type, ref_id)
+);
+CREATE INDEX IF NOT EXISTS ix_settle_items_batch ON settlement_items (batch_id);
+CREATE INDEX IF NOT EXISTS ix_settle_items_txn   ON settlement_items (transaction_id);
 
 -- Reference table for DE39 response codes (join practice)
 CREATE TABLE IF NOT EXISTS response_codes (

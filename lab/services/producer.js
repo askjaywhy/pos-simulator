@@ -9,19 +9,27 @@
 // Message key = masked card, so every version of a transaction (and every transaction for
 // one card) lands on one partition in order (velocity rules and the sinks rely on that).
 //
-// State (id -> seq + fingerprint) is saved to STATE_FILE after each successful send, so a
-// restart doesn't republish the history window (lab test D5).
+// Settlement (event v3): each poll also reads GET /api/batches. A closed batch not published
+// yet is fetched with its items and published once to pos.settlements (key = merchant,
+// event_type settlement.batch.closed). Its items also update the transactions they settle:
+// batch_id / batch_no / settled_at for the sale or capture, refunds_settled_amount for refunds,
+// published as a new version (seq + 1) on pos.transactions. The simulator is still unchanged.
+//
+// State (id -> seq + fingerprint + settlement, and the published batch ids) is saved to
+// STATE_FILE after each successful send, so a restart doesn't republish the history window or
+// the batches (lab test D5).
 //
 // Limit: only the latest 50 transactions are visible through /history, so a change to an
 // older transaction isn't seen. Fixing that needs a simulator API change (out of scope).
 
 const { Kafka, logLevel } = require('kafkajs');
-const { sleep, log, toEvent, retry } = require('./common');
-const { MONEY_STATUSES, planPublish, applyPublished, loadState, saveState } = require('./changes');
+const { sleep, log, toEvent, toSettlementEvent, retry } = require('./common');
+const { MONEY_STATUSES, settlementIndex, planPublish, applyPublished, loadState, loadBatches, saveState } = require('./changes');
 
 const SERVICE = 'tx-producer';
 const POS_API = process.env.POS_API || 'http://host.docker.internal:3001/api';
 const TOPIC = process.env.TOPIC || 'pos.transactions';
+const SETTLEMENT_TOPIC = process.env.SETTLEMENT_TOPIC || 'pos.settlements';
 const POLL_MS = Number(process.env.POLL_MS || 2000);
 const STATE_FILE = process.env.STATE_FILE || '/data/producer-state.json';
 const TRACK_MONEY = process.env.TRACK_MONEY !== 'false'; // refund / capture lookups
@@ -31,6 +39,7 @@ const kafka = new Kafka({ clientId: SERVICE, brokers, logLevel: logLevel.WARN })
 const producer = kafka.producer({ allowAutoTopicCreation: true });
 
 const state = loadState(STATE_FILE);
+const publishedBatches = loadBatches(STATE_FILE);
 let simWasUp = null;
 
 async function getJson(path) {
@@ -38,6 +47,21 @@ async function getJson(path) {
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`${path} HTTP ${res.status}`);
   return res.json();
+}
+
+// Closed batches not published yet, oldest first, each with its items. A simulator without
+// batch endpoints (404) simply has none.
+async function fetchNewBatches() {
+  const body = await getJson('/batches');
+  const list = ((body && body.batches) || [])
+    .filter((b) => b.status === 'CLOSED' && !publishedBatches.has(b.batch_id))
+    .sort((a, b) => String(a.closed_at).localeCompare(String(b.closed_at)));
+  const out = [];
+  for (const b of list) {
+    const full = await getJson(`/batches/${b.batch_id}`);
+    if (full) out.push(full);
+  }
+  return out;
 }
 
 async function fetchHistory() {
@@ -80,34 +104,50 @@ async function pollOnce() {
 
   // History is newest-first; publish oldest-first so Kafka order matches simulator order.
   rows = rows.slice().reverse();
+  const batches = await fetchNewBatches();
   const money = await moneyFor(rows);
-  const plan = planPublish(rows, state, money);
-  if (plan.length === 0) return;
+  const plan = planPublish(rows, state, money, settlementIndex(batches));
+  if (plan.length === 0 && batches.length === 0) return;
 
   const messages = plan.map((p) => {
-    const event = toEvent(p.row, { seq: p.seq, eventType: p.eventType, money: p.money });
+    const event = toEvent(p.row, { seq: p.seq, eventType: p.eventType, money: p.money, settle: p.settle });
     return {
       key: event.card_masked,
       value: JSON.stringify(event),
       headers: { event_type: event.event_type, source: 'pos-simulator' },
     };
   });
+  const settlementMessages = batches.map((b) => {
+    const event = toSettlementEvent(b);
+    return {
+      key: event.merchant_id,
+      value: JSON.stringify(event),
+      headers: { event_type: event.event_type, source: 'pos-simulator' },
+    };
+  });
 
-  await producer.send({ topic: TOPIC, messages });
+  // One request for both topics; state moves on only after the broker has accepted it, so a
+  // failed send is retried whole on the next poll (no settlement counted twice).
+  const topicMessages = [];
+  if (settlementMessages.length) topicMessages.push({ topic: SETTLEMENT_TOPIC, messages: settlementMessages });
+  if (messages.length) topicMessages.push({ topic: TOPIC, messages });
+  await producer.sendBatch({ topicMessages });
   applyPublished(state, plan);
+  for (const b of batches) publishedBatches.add(b.batch_id);
   try {
-    saveState(STATE_FILE, state);
+    saveState(STATE_FILE, state, publishedBatches);
   } catch (err) {
     log(SERVICE, 'could not save state (a restart may republish recent transactions)', { file: STATE_FILE, error: err.message });
   }
   const updates = plan.filter((p) => p.seq > 1).length;
-  log(SERVICE, 'published', { count: messages.length, new: messages.length - updates, updates, topic: TOPIC });
+  if (messages.length) log(SERVICE, 'published', { count: messages.length, new: messages.length - updates, updates, topic: TOPIC });
+  for (const b of batches) log(SERVICE, 'published batch', { batch_id: b.batch_id, merchant_id: b.merchant_id, batch_no: b.batch_no, items: b.item_count, topic: SETTLEMENT_TOPIC });
 }
 
 async function main() {
-  log(SERVICE, 'state loaded', { file: STATE_FILE, transactions: state.size, trackMoney: TRACK_MONEY });
+  log(SERVICE, 'state loaded', { file: STATE_FILE, transactions: state.size, batches: publishedBatches.size, trackMoney: TRACK_MONEY });
   await retry(() => producer.connect(), { service: SERVICE, label: 'kafka connect' });
-  log(SERVICE, 'connected to Kafka', { brokers, topic: TOPIC, pollMs: POLL_MS });
+  log(SERVICE, 'connected to Kafka', { brokers, topic: TOPIC, settlementTopic: SETTLEMENT_TOPIC, pollMs: POLL_MS });
 
   let running = true;
   const stop = async () => {
@@ -135,4 +175,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { pollOnce, producer, state }; // for tests: pollOnce with a stubbed producer.send
+module.exports = { pollOnce, producer, state, publishedBatches }; // for tests: pollOnce with a stubbed producer.sendBatch

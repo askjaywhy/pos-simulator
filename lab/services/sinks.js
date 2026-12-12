@@ -1,5 +1,8 @@
-// tx-sinks: two independent Kafka consumer groups reading pos.transactions.
-//   postgres-sink -> upserts into card_transactions (latest version wins, by seq)
+// tx-sinks: two independent Kafka consumer groups.
+//   postgres-sink -> pos.transactions: upserts into card_transactions (latest version wins, by seq)
+//                    pos.settlements:  settlement_batches + settlement_items (event v3; a replay
+//                    is a no-op, and UNIQUE(item_type, ref_id) mirrors the host's "nothing
+//                    settles twice")
 //   splunk-sink   -> sends each event to Splunk HEC (sourcetype pos:transaction); every
 //                    version is kept there as an audit trail, dashboards dedupe by seq
 //
@@ -17,6 +20,7 @@ const { log, retry, sleep } = require('./common');
 
 const SERVICE = 'tx-sinks';
 const TOPIC = process.env.TOPIC || 'pos.transactions';
+const SETTLEMENT_TOPIC = process.env.SETTLEMENT_TOPIC || 'pos.settlements';
 const DLQ_TOPIC = process.env.DLQ_TOPIC || 'pos.transactions.dlq';
 const brokers = (process.env.KAFKA_BROKERS || 'localhost:9094').split(',');
 const HEC_URL = process.env.SPLUNK_HEC_URL || 'http://localhost:8088/services/collector/event';
@@ -35,6 +39,36 @@ const MIGRATION = `
   ALTER TABLE card_transactions ADD COLUMN IF NOT EXISTS refunded_amount NUMERIC(12,2) NOT NULL DEFAULT 0;
   ALTER TABLE card_transactions ADD COLUMN IF NOT EXISTS seq             INT NOT NULL DEFAULT 1;
   ALTER TABLE card_transactions ADD COLUMN IF NOT EXISTS updated_at      TIMESTAMPTZ;
+  ALTER TABLE card_transactions ADD COLUMN IF NOT EXISTS batch_id        TEXT;
+  ALTER TABLE card_transactions ADD COLUMN IF NOT EXISTS batch_no        INT;
+  ALTER TABLE card_transactions ADD COLUMN IF NOT EXISTS settled_at      TIMESTAMPTZ;
+  ALTER TABLE card_transactions ADD COLUMN IF NOT EXISTS refunds_settled_amount NUMERIC(12,2) NOT NULL DEFAULT 0;
+  CREATE INDEX IF NOT EXISTS ix_card_txn_batch ON card_transactions (batch_id);
+  CREATE TABLE IF NOT EXISTS settlement_batches (
+      batch_id        TEXT PRIMARY KEY,
+      merchant_id     TEXT NOT NULL,
+      terminal_id     TEXT,
+      batch_no        INT NOT NULL,
+      closed_at       TIMESTAMPTZ NOT NULL,
+      item_count      INT NOT NULL,
+      currency_totals JSONB NOT NULL,
+      kafka_partition INT,
+      kafka_offset    BIGINT,
+      loaded_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+  );
+  CREATE TABLE IF NOT EXISTS settlement_items (
+      batch_id       TEXT NOT NULL REFERENCES settlement_batches (batch_id),
+      item_type      TEXT NOT NULL,
+      ref_id         TEXT NOT NULL,
+      transaction_id TEXT NOT NULL,
+      card_brand     TEXT,
+      currency       CHAR(3) NOT NULL,
+      amount         NUMERIC(12,2) NOT NULL,
+      item_time      TIMESTAMPTZ,
+      UNIQUE (item_type, ref_id)
+  );
+  CREATE INDEX IF NOT EXISTS ix_settle_items_batch ON settlement_items (batch_id);
+  CREATE INDEX IF NOT EXISTS ix_settle_items_txn   ON settlement_items (transaction_id);
   INSERT INTO response_codes (code, description, category) VALUES
       ('10', 'Partial Approval',    'approval'),
       ('30', 'Format Error',        'terminal / format'),
@@ -50,9 +84,10 @@ const UPSERT = `
   INSERT INTO card_transactions
     (id, txn_time, card_masked, card_brand, amount, currency, merchant_id,
      status, response_code, response_text, auth_code, mti, kafka_partition, kafka_offset,
-     captured_amount, tip_amount, refunded_amount, seq, updated_at)
+     captured_amount, tip_amount, refunded_amount, seq, updated_at,
+     batch_id, batch_no, settled_at, refunds_settled_amount)
   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
-          CASE WHEN $18 > 1 THEN now() END)
+          CASE WHEN $18 > 1 THEN now() END, $19,$20,$21,$22)
   ON CONFLICT (id) DO UPDATE SET
      status = EXCLUDED.status,
      response_code = EXCLUDED.response_code,
@@ -60,6 +95,10 @@ const UPSERT = `
      captured_amount = EXCLUDED.captured_amount,
      tip_amount = EXCLUDED.tip_amount,
      refunded_amount = EXCLUDED.refunded_amount,
+     batch_id = EXCLUDED.batch_id,
+     batch_no = EXCLUDED.batch_no,
+     settled_at = EXCLUDED.settled_at,
+     refunds_settled_amount = EXCLUDED.refunds_settled_amount,
      seq = EXCLUDED.seq,
      updated_at = CASE WHEN EXCLUDED.seq > card_transactions.seq THEN now() ELSE card_transactions.updated_at END,
      kafka_partition = EXCLUDED.kafka_partition,
@@ -73,7 +112,45 @@ async function toPostgres(e, partition, offset) {
     e.merchant_id, e.status, e.response_code, e.response_text, e.auth_code, e.mti,
     partition, Number(offset),
     e.captured_amount ?? null, e.tip_amount ?? null, e.refunded_amount ?? 0, Number(e.seq) || 1,
+    e.batch_id ?? null, e.batch_no ?? null, e.settled_at ?? null, e.refunds_settled_amount ?? 0,
   ]);
+}
+
+const INSERT_BATCH = `
+  INSERT INTO settlement_batches
+    (batch_id, merchant_id, terminal_id, batch_no, closed_at, item_count, currency_totals, kafka_partition, kafka_offset)
+  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+  ON CONFLICT (batch_id) DO NOTHING`;
+const INSERT_ITEM = `
+  INSERT INTO settlement_items
+    (batch_id, item_type, ref_id, transaction_id, card_brand, currency, amount, item_time)
+  VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+  ON CONFLICT (item_type, ref_id) DO NOTHING`;
+
+// One closed batch, written atomically: the batch row and all its items, or nothing.
+async function toPostgresSettlement(e, partition, offset) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(INSERT_BATCH, [e.batch_id, e.merchant_id, e.terminal_id ?? null, e.batch_no, e.closed_at,
+      e.item_count, JSON.stringify(e.currency_totals || []), partition, Number(offset)]);
+    for (const i of e.items || []) {
+      await client.query(INSERT_ITEM, [e.batch_id, i.item_type, i.ref_id, i.transaction_id, i.card_brand ?? null,
+        i.currency, i.amount, i.item_time ?? null]);
+    }
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+// postgres-sink handler: route by event type (both topics share the consumer group).
+async function toPostgresAny(e, partition, offset) {
+  if (e.event_type === 'settlement.batch.closed') return toPostgresSettlement(e, partition, offset);
+  return toPostgres(e, partition, offset);
 }
 
 // Splunk sourcetype per Kafka topic
@@ -81,6 +158,7 @@ const SOURCETYPES = {
   'pos.transactions': 'pos:transaction',
   'pos.fraud.alerts': 'pos:fraud',
   'pos.disputes': 'pos:dispute',
+  [SETTLEMENT_TOPIC]: 'pos:settlement',
 };
 const SPLUNK_TOPICS = (process.env.SPLUNK_TOPICS || Object.keys(SOURCETYPES).join(',')).split(',');
 
@@ -141,7 +219,7 @@ async function runGroup(groupId, handler, topics = [TOPIC]) {
       for (let attempt = 1; ; attempt++) {
         try {
           await handler(event, partition, message.offset, topic);
-          log(SERVICE, 'delivered', { groupId, topic, id: event.transaction_id, seq: event.seq, partition, offset: message.offset });
+          log(SERVICE, 'delivered', { groupId, topic, id: event.transaction_id || event.batch_id, seq: event.seq, partition, offset: message.offset });
           return;
         } catch (err) {
           if (isPermanent(err)) {
@@ -166,7 +244,7 @@ async function main() {
   await retry(() => dlqProducer.connect(), { service: SERVICE, label: 'dead-letter producer connect' });
 
   const consumers = await Promise.all([
-    runGroup('postgres-sink', toPostgres),
+    runGroup('postgres-sink', toPostgresAny, [TOPIC, SETTLEMENT_TOPIC]),
     runGroup('splunk-sink', toSplunk, SPLUNK_TOPICS),
   ]);
 
@@ -187,4 +265,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { isPermanent, toPostgres, UPSERT, MIGRATION };
+module.exports = { isPermanent, toPostgres, toPostgresSettlement, toPostgresAny, UPSERT, MIGRATION, INSERT_BATCH, INSERT_ITEM };

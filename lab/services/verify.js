@@ -12,7 +12,10 @@
 //   E. Batch settlement: a sale with a refund, a partial approval and a captured tab for a
 //      merchant of its own; wait until Postgres has the final versions, close the batch, then
 //      reconcile the host's batch totals with Postgres (count, sales, refunds, net) and the
-//      clearing file with the batch (hash total, record count, trailer net).
+//      clearing file with the batch (hash total, record count, trailer net). Event v3: the
+//      close must reach the pipeline (settlement_batches / settlement_items = the host's batch,
+//      the three transactions carry its batch_id); then a refund of the settled sale settles in
+//      batch 2 as a credit, while the sale keeps batch 1 and its refunds_settled_amount grows.
 //
 // Each scenario waits until the first version is in Postgres before changing the
 // transaction, so versions are deterministic (seq 1, then seq 2).
@@ -240,10 +243,56 @@ async function scenarioSettlement() {
   check('clearing-file', 'settlement: record count', lines.length, Number(f.slice(1, 9)));
   check('clearing-file', 'settlement: hash total = sales + refunds', money(usd.sale_amount + usd.refund_amount), money(Number(f.slice(17, 35)) / 100));
   check('clearing-file', 'settlement: trailer net = batch', money(usd.net_amount), money((t[52] === 'D' ? -1 : 1) * Number(t.slice(53, 69)) / 100));
+
+  // Event v3: the close reaches Postgres through pos.settlements, and the transactions it
+  // settled carry its batch_id (published as a new version on pos.transactions).
+  const v3 = await waitFor('Postgres settlement (event v3)', async () => {
+    const b = (await pool.query('SELECT item_count FROM settlement_batches WHERE batch_id = $1', [batch.batch_id])).rows[0];
+    if (!b) return null;
+    const tagged = (await pool.query(
+      'SELECT COUNT(*)::int AS n FROM card_transactions WHERE merchant_id = $1 AND batch_id = $2', [merchant, batch.batch_id])).rows[0].n;
+    if (tagged !== 3) return null;
+    const items = (await pool.query(
+      `SELECT COUNT(*)::int AS n,
+              COALESCE(SUM(amount) FILTER (WHERE item_type = 'sale'), 0) AS sales,
+              COALESCE(SUM(amount) FILTER (WHERE item_type = 'refund'), 0) AS refunds
+       FROM settlement_items WHERE batch_id = $1`, [batch.batch_id])).rows[0];
+    return { b, items, tagged };
+  });
+  console.log(`   Pipeline: batch ${batch.batch_no} in Postgres with its items in ${(v3.ms / 1000).toFixed(1)}s`);
+  check('postgres', 'v3: settlement_batches item_count', batch.item_count, v3.value.b.item_count);
+  check('postgres', 'v3: settlement_items = batch items', batch.item_count, v3.value.items.n);
+  check('postgres', 'v3: settled sales = batch', money(usd.sale_amount), money(v3.value.items.sales));
+  check('postgres', 'v3: settled refunds = batch', money(usd.refund_amount), money(v3.value.items.refunds));
+  check('postgres', 'v3: transactions carry batch_id', 3, v3.value.tagged);
+  const spB = await waitFor('Splunk settlement event', async () => {
+    const rows = await splunkSearch(`search sourcetype="pos:settlement" "${batch.batch_id}" | fields _raw`);
+    const ev = rows.filter((r) => r._raw).map((r) => JSON.parse(r._raw)).find((e) => e.batch_id === batch.batch_id);
+    return ev || null;
+  });
+  check('splunk', 'v3: settlement event item_count', batch.item_count, spB.value.item_count);
+
+  // A refund of a settled sale settles in the next batch, as a credit; the sale stays in batch 1
+  await sim('POST', `/transactions/${visa.transaction_id}/refund`, { amount: 1 });
+  const res2 = await fetch(`${POS_API}/batches/close`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ merchant_id: merchant }),
+  });
+  check('simulator', 'v3: batch 2 closed (refund after close)', 201, res2.status);
+  const batch2 = await res2.json();
+  const v3b = await waitFor('Postgres batch 2 (event v3)', async () => {
+    const items = (await pool.query(
+      'SELECT item_type, amount FROM settlement_items WHERE batch_id = $1 ORDER BY item_type', [batch2.batch_id])).rows;
+    const row = await pgRow(visa.transaction_id);
+    return items.length && row && Number(row.refunds_settled_amount) === 4 ? { items, row } : null;
+  });
+  console.log(`   Batch ${batch2.batch_no}: ${v3b.value.items.map((i) => `${i.item_type} ${money(i.amount)}`).join(', ')}`);
+  check('postgres', 'v3: batch 2 holds only the refund', 'refund:1.00', v3b.value.items.map((i) => `${i.item_type}:${money(i.amount)}`).join(','));
+  check('postgres', 'v3: sale keeps batch 1', batch.batch_no, v3b.value.row.batch_no);
+  check('postgres', 'v3: refunds_settled_amount', '4.00', money(v3b.value.row.refunds_settled_amount));
 }
 
 async function main() {
-  console.log('verify v6 (sale, refund, reversal, pre-auth capture, partial approval, batch settlement; Splunk parses _raw, latest by seq)');
+  console.log('verify v7 (sale, refund, reversal, pre-auth capture, partial approval, batch settlement + event v3; Splunk parses _raw, latest by seq)');
   EXP = await testCardExp(POS_API);
   console.log(`test-card expiry ${EXP} (from the simulator)`);
   await scenarioSale();

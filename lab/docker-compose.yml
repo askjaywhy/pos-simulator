@@ -2,13 +2,15 @@
 #
 # Data flow:
 #   POS simulator API (host, :3001)
-#     -> tx-producer  (polls /api/transactions/history, publishes new transactions)
-#     -> Kafka topic  pos.transactions
+#     -> tx-producer  (polls /api/transactions/history and /api/batches, publishes new
+#                      transactions, changes and closed batches)
+#     -> Kafka topics pos.transactions, pos.settlements (event v3)
 #     -> tx-sinks     (two consumer groups: postgres-sink, splunk-sink)
-#     -> Postgres (card_transactions)   and   Splunk (sourcetype pos:transaction)
+#     -> Postgres (card_transactions, settlement_batches, settlement_items)
+#        and Splunk (sourcetypes pos:transaction, pos:settlement)
 #   risk-service (consumer group fraud-engine) scores each transaction, writes fraud alerts,
 #     card blocks and disputes to Postgres, publishes pos.fraud.alerts / pos.disputes,
-#     and serves the risk API + console on :3002. splunk-sink forwards all three topics.
+#     and serves the risk API + console on :3002. splunk-sink forwards all four topics.
 #
 # Start:  docker compose up -d --build        (or .\Start-Lab.ps1)
 # Traffic: docker compose run --rm traffic
@@ -115,6 +117,7 @@ services:
       <<: *sim
       KAFKA_BROKERS: kafka:9092
       TOPIC: pos.transactions
+      SETTLEMENT_TOPIC: pos.settlements   # event v3: closed batches
       POLL_MS: 2000
       STATE_FILE: /data/producer-state.json   # published ids + versions; survives restarts (no replay)
     volumes:
@@ -131,6 +134,7 @@ services:
     environment:
       KAFKA_BROKERS: kafka:9092
       TOPIC: pos.transactions
+      SETTLEMENT_TOPIC: pos.settlements
       PGHOST: postgres
       PGUSER: poslab
       PGPASSWORD: poslab

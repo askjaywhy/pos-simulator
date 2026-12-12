@@ -47,8 +47,10 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
 
   QA lab (lab/, Docker): Kafka, Postgres, Splunk, risk-service :3002, soap-service :3003,
   Java tests (REST Assured, Cucumber, Selenium). Talks to the simulator only through its API
-  (reads transactions; the risk service pushes card blocks to /api/cards/blocks).
-  See lab/README.md.
+  (reads transactions and closed batches; the risk service pushes card blocks to /api/cards/blocks).
+  Event v3: tx-producer publishes each closed batch to pos.settlements and a new version of
+  every transaction it settled (batch_id, batch_no, settled_at, refunds_settled_amount);
+  Postgres keeps settlement_batches / settlement_items. See lab/README.md.
 
 =====================================================================================
 2. API (/api)

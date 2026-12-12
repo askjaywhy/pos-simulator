@@ -56,6 +56,12 @@ page-object UI test layer for this simulator. These rules bind all of them.
   primary-only bitmap (`batch-settlement.spec.js` asserts it). Spec (18) closes a unique merchant
   per test: **never close `MERCHANT01` in a spec** (it would settle other suites' sales). Parser
   for the clearing file: `backend/clearing-file.js`.
+- **Lab event v3 (settlement):** `lab/services/producer.js` also polls `GET /api/batches` and publishes
+  each closed batch once to `pos.settlements` (`settlement.batch.closed`), plus a new version of every
+  transaction it settled (`batch_id`, `batch_no`, `settled_at`, `refunds_settled_amount`). The
+  fingerprint only grows for settled rows (unsettled = v2 fingerprint; a unit test pins it). Published
+  batch ids live in the producer state file (`batches`). Postgres: `settlement_batches`,
+  `settlement_items` (UNIQUE item_type, ref_id). `verify` v7 = 51 checks; producer unit tests 16.
 
 ## Test cards (from `backend/server.js` TEST_CARDS and the UI dropdown)
 | Card (mask in output) | Brand | Expected |

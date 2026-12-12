@@ -3,9 +3,10 @@
 // The producer publishes a transaction when it first appears in the simulator's history
 // (seq 1, event_type card.transaction) and again whenever its fingerprint changes
 // (seq + 1, event_type card.transaction.updated). The fingerprint covers what can change
-// after authorization: status (REVERSED, CAPTURED, fault statuses), the captured amount and
-// the refunded total. State survives restarts in a small JSON file, so a restart doesn't
-// republish the history window.
+// after authorization: status (REVERSED, CAPTURED, fault statuses), the captured amount, the
+// refunded total and, since event v3, settlement (the batch that settled the sale and the
+// total of its refunds that have settled). State survives restarts in a small JSON file, so a
+// restart doesn't republish the history window or the batches already published.
 
 const fs = require('fs');
 const path = require('path');
@@ -15,16 +16,45 @@ const MONEY_STATUSES = new Set(['APPROVED', 'AUTHORIZED', 'CAPTURED']);
 
 const num = (v) => (v === undefined || v === null || v === '' ? null : Number(v));
 
-function fingerprint(row, money = {}) {
+// Settlement only extends the fingerprint once something has settled, so an unsettled
+// transaction keeps its v2 fingerprint and upgrading the producer republishes nothing.
+function fingerprint(row, money = {}, settle = {}) {
   const captured = num(money.captured_amount);
   const refunded = num(money.refunded_amount) || 0;
-  return `${row.status}|${captured === null ? '' : captured.toFixed(2)}|${refunded.toFixed(2)}`;
+  const base = `${row.status}|${captured === null ? '' : captured.toFixed(2)}|${refunded.toFixed(2)}`;
+  const batchId = settle.batch_id || '';
+  const refundsSettled = num(settle.refunds_settled_amount) || 0;
+  return batchId || refundsSettled ? `${base}|${batchId}|${refundsSettled.toFixed(2)}` : base;
 }
 
-// rows: simulator history rows, oldest first. state: Map id -> { seq, fp, captured_amount, tip_amount }.
+// Settlement increments from batches seen for the first time in this poll.
+// batches: [{ batch_id, batch_no, closed_at, items: [{ item_type, transaction_id, amount }] }]
+// Returns Map transaction_id -> { batch_id, batch_no, settled_at } for sale items, and
+// { refunds_settled_inc } summed over refund items (a refund settles in the batch open when it
+// was made, which can be a later batch than its sale).
+function settlementIndex(batches) {
+  const out = new Map();
+  for (const b of batches) {
+    for (const it of b.items || []) {
+      const cur = out.get(it.transaction_id) || {};
+      if (it.item_type === 'sale') {
+        Object.assign(cur, { batch_id: b.batch_id, batch_no: b.batch_no, settled_at: b.closed_at });
+      } else if (it.item_type === 'refund') {
+        const minor = Math.round((cur.refunds_settled_inc || 0) * 100) + Math.round(Number(it.amount) * 100);
+        cur.refunds_settled_inc = minor / 100;
+      }
+      out.set(it.transaction_id, cur);
+    }
+  }
+  return out;
+}
+
+// rows: simulator history rows, oldest first. state: Map id -> { seq, fp, captured_amount, tip_amount,
+// batch_id, batch_no, settled_at, refunds_settled_amount }.
 // moneyById: Map id -> { captured_amount, tip_amount, refunded_amount } (missing = none known).
-// Returns [{ row, seq, eventType, money, fp }] to publish, in order. Does not mutate state.
-function planPublish(rows, state, moneyById = new Map()) {
+// settleById: settlementIndex() of the batches new in this poll (missing = nothing new settled).
+// Returns [{ row, seq, eventType, money, settle, fp }] to publish, in order. Does not mutate state.
+function planPublish(rows, state, moneyById = new Map(), settleById = new Map()) {
   const out = [];
   for (const row of rows) {
     const prev = state.get(row.id);
@@ -35,9 +65,17 @@ function planPublish(rows, state, moneyById = new Map()) {
       ...(prev ? { captured_amount: prev.captured_amount ?? null, tip_amount: prev.tip_amount ?? null } : {}),
       ...(moneyById.get(row.id) || {}),
     };
-    const fp = fingerprint(row, money);
-    if (!prev) out.push({ row, seq: 1, eventType: 'card.transaction', money, fp });
-    else if (prev.fp !== fp) out.push({ row, seq: prev.seq + 1, eventType: 'card.transaction.updated', money, fp });
+    const inc = settleById.get(row.id) || {};
+    const prevRefunds = Math.round((num(prev && prev.refunds_settled_amount) || 0) * 100);
+    const settle = {
+      batch_id: inc.batch_id ?? (prev && prev.batch_id) ?? null,
+      batch_no: inc.batch_no ?? (prev && prev.batch_no) ?? null,
+      settled_at: inc.settled_at ?? (prev && prev.settled_at) ?? null,
+      refunds_settled_amount: (prevRefunds + Math.round((inc.refunds_settled_inc || 0) * 100)) / 100,
+    };
+    const fp = fingerprint(row, money, settle);
+    if (!prev) out.push({ row, seq: 1, eventType: 'card.transaction', money, settle, fp });
+    else if (prev.fp !== fp) out.push({ row, seq: prev.seq + 1, eventType: 'card.transaction.updated', money, settle, fp });
   }
   return out;
 }
@@ -46,34 +84,51 @@ function planPublish(rows, state, moneyById = new Map()) {
 // the most recently active transactions.
 function applyPublished(state, published, maxEntries = 1000) {
   for (const p of published) {
+    const s = p.settle || {};
     state.delete(p.row.id);
     state.set(p.row.id, {
       seq: p.seq,
       fp: p.fp,
       captured_amount: p.money.captured_amount ?? null,
       tip_amount: p.money.tip_amount ?? null,
+      ...(s.batch_id || s.refunds_settled_amount
+        ? { batch_id: s.batch_id ?? null, batch_no: s.batch_no ?? null, settled_at: s.settled_at ?? null,
+            refunds_settled_amount: s.refunds_settled_amount || 0 }
+        : {}),
     });
   }
   while (state.size > maxEntries) state.delete(state.keys().next().value);
   return state;
 }
 
-function loadState(file) {
+function readState(file) {
   try {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (!raw || raw.version !== 1 || !Array.isArray(raw.entries)) return new Map();
-    return new Map(raw.entries);
+    return raw && raw.version === 1 && Array.isArray(raw.entries) ? raw : null;
   } catch {
-    return new Map(); // missing or unreadable: start fresh (first sight of each id republishes once)
+    return null; // missing or unreadable: start fresh (first sight of each id republishes once)
   }
 }
 
-// Atomic write: temp file in the same folder, then rename.
-function saveState(file, state) {
+function loadState(file) {
+  const raw = readState(file);
+  return raw ? new Map(raw.entries) : new Map();
+}
+
+// Ids of batches already published (absent in a pre-v3 state file: every closed batch is
+// published once, which the sinks absorb idempotently).
+function loadBatches(file) {
+  const raw = readState(file);
+  return new Set(raw && Array.isArray(raw.batches) ? raw.batches : []);
+}
+
+// Atomic write: temp file in the same folder, then rename. Keeps the newest maxBatches ids.
+function saveState(file, state, batches = new Set(), maxBatches = 1000) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ version: 1, saved_at: new Date().toISOString(), entries: [...state] }));
+  const ids = [...batches].slice(-maxBatches);
+  fs.writeFileSync(tmp, JSON.stringify({ version: 1, saved_at: new Date().toISOString(), entries: [...state], batches: ids }));
   fs.renameSync(tmp, file);
 }
 
-module.exports = { MONEY_STATUSES, fingerprint, planPublish, applyPublished, loadState, saveState };
+module.exports = { MONEY_STATUSES, fingerprint, settlementIndex, planPublish, applyPublished, loadState, loadBatches, saveState };

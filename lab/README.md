@@ -5,25 +5,36 @@ data validation, and Splunk monitoring. The simulator itself is not changed.
 
 ```
 POS simulator (:3001)                      [runs on Windows as usual]
-   │  GET /api/transactions/history every 2s
+   │  GET /api/transactions/history and /api/batches every 2s
    ▼
 tx-producer ──► Kafka topic pos.transactions (3 partitions, key = masked card)
+            └─► Kafka topic pos.settlements  (closed batches, key = merchant; event v3)
                    │
-                   ├─► consumer group postgres-sink ─► Postgres  card_transactions
-                   └─► consumer group splunk-sink   ─► Splunk    sourcetype pos:transaction
+                   ├─► consumer group postgres-sink ─► Postgres  card_transactions,
+                   │                                             settlement_batches, settlement_items
+                   └─► consumer group splunk-sink   ─► Splunk    sourcetypes pos:transaction, pos:settlement
 ```
 
-### Transaction lifecycle (event v2)
+### Transaction lifecycle (event v2, settlement in v3)
 The producer publishes a transaction when it first appears (`seq` 1, `event_type`
 `card.transaction`) and again whenever it changes (`seq` + 1, `card.transaction.updated`):
 status (`REVERSED`, `CAPTURED`, fault statuses), captured amount and tip (pre-auth capture),
 or refunded total. Every version uses the same Kafka key, so versions stay in order.
 
+**Event v3 (settlement):** when the simulator closes a batch, the producer publishes it once to
+`pos.settlements` (`settlement.batch.closed`: batch id/no, merchant, totals per currency, every
+settled item) and a new version of each transaction it settled, carrying `batch_id`, `batch_no`,
+`settled_at` and `refunds_settled_amount`. A refund settles in the batch open when it was made,
+so a sale can sit in batch 1 while a later refund of it settles in batch 2. An unsettled
+transaction's fingerprint is unchanged from v2, so upgrading the producer republishes nothing.
+
 | Target | What it keeps |
 |---|---|
-| Postgres `card_transactions` | One row per transaction at its latest version (the highest `seq` wins; a replayed older version is ignored). `amount` stays the original sale / authorized amount; `captured_amount`, `tip_amount`, `refunded_amount`, `seq`, `updated_at` show what changed |
+| Postgres `card_transactions` | One row per transaction at its latest version (the highest `seq` wins; a replayed older version is ignored). `amount` stays the original sale / authorized amount; `captured_amount`, `tip_amount`, `refunded_amount`, `seq`, `updated_at` show what changed; `batch_id`, `batch_no`, `settled_at`, `refunds_settled_amount` show settlement (v3) |
+| Postgres `settlement_batches`, `settlement_items` | One row per closed batch (totals as the host reported them) and one per settled item. `UNIQUE (item_type, ref_id)` mirrors the host's "nothing settles twice"; a replayed batch is a no-op, and a batch loads whole or not at all |
+| Splunk `pos:settlement` | One event per closed batch |
 | Splunk `pos:transaction` | Every version (audit trail). Dashboards use `dedup transaction_id sortby -seq` so each transaction counts once |
-| Fraud engine | Scores a transaction once, on first sight; update events are skipped |
+| Fraud engine | Scores a transaction once, on first sight; update events are skipped; it doesn't read `pos.settlements` |
 | Dead letters | A message that can never load (bad JSON, Postgres data/constraint error) goes to topic `pos.transactions.dlq` with the reason instead of stalling its partition |
 
 - **Restart-safe:** the producer saves what it published to `/data/producer-state.json` (volume
@@ -82,7 +93,7 @@ docker exec -it pos-postgres psql -U poslab -d poslab
 **SQL / backend data validation**
 5. Run `sql/practice-queries.sql`. Queries 3 and 4 should return 0 rows. Each one is a data-quality rule.
 6. Pick a transaction in the simulator UI. Find it by `id` in Postgres and in Splunk, then compare every field. This is what `verify.js` automates.
-7. Settlement reconciliation: close a batch for a merchant (`POST http://localhost:3001/api/batches/close {"merchant_id":"M"}`), then compare its `currency_totals` with `SELECT SUM(COALESCE(captured_amount, amount)), SUM(refunded_amount) FROM card_transactions WHERE merchant_id = 'M' AND status IN ('APPROVED','CAPTURED')`. `verify` scenario E does this automatically, and checks the clearing file's trailer and hash total too.
+7. Settlement reconciliation: close a batch for a merchant (`POST http://localhost:3001/api/batches/close {"merchant_id":"M"}`), then compare its `currency_totals` with `SELECT SUM(COALESCE(captured_amount, amount)), SUM(refunded_amount) FROM card_transactions WHERE merchant_id = 'M' AND status IN ('APPROVED','CAPTURED')`. `verify` scenario E does this automatically, and checks the clearing file's trailer and hash total too. Since event v3 it also reconciles the host's batch with `settlement_items` (`SELECT item_type, SUM(amount) FROM settlement_items WHERE batch_id = '…' GROUP BY 1`), checks the settled transactions carry its `batch_id`, and settles a refund of a settled sale in batch 2.
 
 **Splunk**
 8. The dashboard is a starting point. Add panels for average ticket by merchant, declines in the last 5 minutes, and transactions over $500.
