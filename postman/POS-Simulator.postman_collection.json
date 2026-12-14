@@ -90,6 +90,14 @@
     {
       "key": "b7Batch",
       "value": ""
+    },
+    {
+      "key": "p8Txn",
+      "value": ""
+    },
+    {
+      "key": "p8Hex",
+      "value": ""
     }
   ],
   "item": [
@@ -4467,6 +4475,207 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('HTTP 404', () => pm.response.to.have.status(404));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "8 Binary packing (POSSIM-BIN v1)",
+      "description": "Runs once per Newman run. A chip sale, then its 0100/0110 packed as binary (2-byte length header, BCD MTI and n fields, binary bitmap, DE2 LLVAR with masked digits as F nibbles, DE55 LLLVAR raw bytes), the 0100 unpacked back to its fields, and an unpack error that names the field and byte offset.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.info.iteration > 0) { pm.execution.skipRequest(); }"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "Chip sale for packing",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"card_number\": \"4111111111111111\",\n  \"exp_date\": \"{{exp_date}}\",\n  \"cvv\": \"123\",\n  \"amount\": 19.99,\n  \"entry_mode\": \"chip\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200, APPROVED', () => { pm.response.to.have.status(200); pm.expect(b.status).to.eql('APPROVED'); });",
+                  "pm.collectionVariables.set('p8Txn', b.transaction_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Packed 0100/0110 -> BCD, binary bitmap, F-nibble PAN",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{p8Txn}}/iso8583/packed",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{p8Txn}}",
+                "iso8583",
+                "packed"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "const m = b.messages || [];",
+                  "const lay = (msg, de) => (msg.layout || []).find((l) => l.de === de) || {};",
+                  "pm.test('HTTP 200, profile POSSIM-BIN v1, 0100 then 0110', () => {",
+                  "  pm.response.to.have.status(200);",
+                  "  pm.expect(b.profile).to.eql('POSSIM-BIN v1');",
+                  "  pm.expect(m.map((x) => x.mti)).to.eql(['0100', '0110']);",
+                  "});",
+                  "pm.test('length header = packed byte count', () => {",
+                  "  pm.expect(parseInt(m[0].header_hex, 16)).to.eql(m[0].packed_hex.length / 2);",
+                  "  pm.expect(m[0].length).to.eql(m[0].packed_hex.length / 2);",
+                  "});",
+                  "pm.test('MTI BCD + binary bitmap 7038040002C08200', () => pm.expect(m[0].packed_hex.slice(0, 20)).to.eql('0100' + '7038040002C08200'));",
+                  "pm.test('DE2 LLVAR 16, masked digits as F nibbles', () => { pm.expect(lay(m[0], 2).prefix_hex).to.eql('16'); pm.expect(lay(m[0], 2).value_hex).to.eql('411111FFFFFF1111'); });",
+                  "pm.test('DE4 BCD 000000001999, DE22 051 -> 0051', () => { pm.expect(lay(m[0], 4).value_hex).to.eql('000000001999'); pm.expect(lay(m[0], 22).value_hex).to.eql('0051'); });",
+                  "pm.test('DE55 LLLVAR prefix = byte count', () => pm.expect(parseInt(lay(m[0], 55).prefix_hex, 10)).to.eql(lay(m[0], 55).value_hex.length / 2));",
+                  "pm.collectionVariables.set('p8Hex', m[0].header_hex + m[0].packed_hex);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unpack the 0100 -> stored fields",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/tools/iso8583/unpack",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "tools",
+                "iso8583",
+                "unpack"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"hex\": \"{{p8Hex}}\", \"header\": true }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200, MTI 0100, bitmap round-trips', () => { pm.response.to.have.status(200); pm.expect(b.mti).to.eql('0100'); pm.expect(b.bitmap).to.eql('7038040002C08200'); });",
+                  "pm.test('DE2 comes back truncated, DE4 and DE22 as sent', () => {",
+                  "  pm.expect(b.fields['2']).to.eql('411111******1111');",
+                  "  pm.expect(b.fields['4']).to.eql('000000001999');",
+                  "  pm.expect(b.fields['22']).to.eql('051');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unpack a truncated message -> 400 with DE and offset",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/tools/iso8583/unpack",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "tools",
+                "iso8583",
+                "unpack"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"hex\": \"01007038040002C08200164111\", \"header\": false }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 400', () => pm.response.to.have.status(400));",
+                  "pm.test('error names DE2 and the byte offset', () => { pm.expect(b.de).to.eql(2); pm.expect(b.offset).to.eql(11); pm.expect(b.error).to.match(/truncated/); });"
                 ]
               }
             }

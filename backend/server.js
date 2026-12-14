@@ -10,6 +10,7 @@ const {
   retrievalRef, buildReconciliation, buildReconciliationResponse
 } = require('./emv-iso8583');
 const { buildClearingFile } = require('./clearing-file');
+const isoPack = require('./iso8583-pack');
 const { testCardExpiryInfo } = require('./test-expiry');
 const { FAULTS, listFaults, buildTrace, TTQ, TERMINAL_ERRORS } = require('./apdu-trace');
 const decoder = require('./emv-decoder');
@@ -840,6 +841,36 @@ app.get('/api/transactions/:id/iso8583', (req, res) => {
   );
 });
 
+// Binary packing (POSSIM-BIN v1, backend/iso8583-pack.js): every stored message of a transaction,
+// packed on request (nothing new is stored; hex_message is unchanged). DE2 is the stored truncated
+// PAN, so masked digits pack as F nibbles and no packed message holds a full PAN.
+const packOne = (role, m) => {
+  const p = isoPack.pack(m);
+  return { role, mti: p.mti, length: p.length, header_hex: p.header_hex, packed_hex: p.packed_hex, layout: p.layout };
+};
+
+app.get('/api/transactions/:id/iso8583/packed', async (req, res) => {
+  try {
+    const row = await dbGet('SELECT id, iso8583_message, iso8583_response FROM transactions WHERE id = ?', [req.params.id]);
+    if (!row) return res.status(404).json({ error: 'Transaction not found' });
+    const parse = (t) => (t ? JSON.parse(t) : null);
+    const messages = [];
+    const add = (role, m) => { if (m && m.mti) messages.push(packOne(role, m)); };
+    add('authorization request', parse(row.iso8583_message));
+    add('authorization response', parse(row.iso8583_response));
+    const cap = await dbGet('SELECT iso8583_message, iso8583_response FROM captures WHERE transaction_id = ?', [row.id]);
+    if (cap) { add('completion (capture)', parse(cap.iso8583_message)); add('completion response', parse(cap.iso8583_response)); }
+    const refunds = await dbAll('SELECT iso8583_message FROM refunds WHERE transaction_id = ? ORDER BY timestamp, id', [row.id]);
+    for (const r of refunds) add('refund', parse(r.iso8583_message));
+    const rev = await dbGet('SELECT iso8583_message FROM reversals WHERE transaction_id = ?', [row.id]);
+    if (rev) add('reversal', parse(rev.iso8583_message));
+    res.json({ transaction_id: row.id, profile: isoPack.PROFILE, messages });
+  } catch (e) {
+    if (e instanceof isoPack.PackError) return res.status(500).json({ error: `Could not pack a stored message: ${e.message}` });
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
 // Refunds (DEF-007): APPROVED transactions only, persisted, total capped at the original amount.
 // Body (optional): { "amount": 25.50 }. Omitted = refund whatever is still refundable.
 // Refunds and reversals are serialized in-process so two concurrent requests can't both pass
@@ -1427,6 +1458,20 @@ app.get('/api/faults', (req, res) => {
 
 // Decoder for support work. Any subset of: tvr, tsi, cvm_results, cid, sw, cvm_list, tlv_hex
 // (decoded + explained), de55 (required-tag check), log (APDU log text).
+// Unpack a POSSIM-BIN v1 message (e.g. a hex dump from a host trace). header: true / false, or
+// omitted to detect the 2-byte length header. Errors name the data element and byte offset.
+app.post('/api/tools/iso8583/unpack', (req, res) => {
+  const b = req.body || {};
+  if (typeof b.hex !== 'string' || !b.hex.trim()) return res.status(400).json({ error: 'hex is required' });
+  if (b.header !== undefined && typeof b.header !== 'boolean') return res.status(400).json({ error: 'header must be true or false' });
+  try {
+    res.json(isoPack.unpack(b.hex, { header: b.header }));
+  } catch (e) {
+    if (e instanceof isoPack.PackError) return res.status(400).json({ error: e.message, de: e.de, offset: e.offset });
+    res.status(500).json({ error: 'Unpack failed' });
+  }
+});
+
 app.post('/api/tools/emv-decode', (req, res) => {
   const b = req.body || {};
   const jobs = {
@@ -1748,6 +1793,24 @@ app.get('/api/batches/:id', async (req, res) => {
   }
 });
 
+// 0500/0510 per currency, packed (POSSIM-BIN v1): the only messages with a secondary bitmap.
+app.get('/api/batches/:id/iso8583/packed', async (req, res) => {
+  try {
+    const row = await dbGet('SELECT summary FROM batches WHERE id = ?', [req.params.id]);
+    if (!row) return res.status(404).json({ error: 'Batch not found' });
+    const b = JSON.parse(row.summary);
+    const messages = [];
+    for (const r of b.reconciliation || []) {
+      messages.push({ currency: r.currency, ...packOne('reconciliation request', r.request) });
+      messages.push({ currency: r.currency, ...packOne('reconciliation response', r.response) });
+    }
+    res.json({ batch_id: b.batch_id, batch_no: b.batch_no, merchant_id: b.merchant_id, profile: isoPack.PROFILE, messages });
+  } catch (e) {
+    if (e instanceof isoPack.PackError) return res.status(500).json({ error: `Could not pack a stored message: ${e.message}` });
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
 app.get('/api/batches/:id/clearing-file', async (req, res) => {
   try {
     const row = await dbGet('SELECT summary, clearing_file FROM batches WHERE id = ?', [req.params.id]);
@@ -1794,7 +1857,8 @@ initializeDatabase().then(() => {
   console.log('  GET  /api/transactions/:id/emv        - Get transaction EMV data\n');
   console.log('📋 ISO 8583 ENDPOINTS:');
   console.log('  GET  /api/iso8583-fields              - View all ISO 8583 fields');
-  console.log('  GET  /api/transactions/:id/iso8583    - Get transaction ISO 8583 format\n');
+  console.log('  GET  /api/transactions/:id/iso8583    - Get transaction ISO 8583 format');
+  console.log('  GET  /api/transactions/:id/iso8583/packed - Every message of it, binary packed (POSSIM-BIN v1)\n');
   console.log('💳 TRANSACTION ENDPOINTS:');
   console.log('  POST /api/transactions/process        - Process a payment');
   console.log('  GET  /api/transactions/history        - View transaction history');
@@ -1818,10 +1882,12 @@ initializeDatabase().then(() => {
   console.log('  POST /api/batches/close               - Close the batch {merchant_id?}: totals, 0500/0510, clearing file');
   console.log('  GET  /api/batches[?merchant_id=]      - Closed batches');
   console.log('  GET  /api/batches/:id                 - Batch with items');
-  console.log('  GET  /api/batches/:id/clearing-file   - Clearing file (POSSIM-CLR v1, fixed width)\n');
+  console.log('  GET  /api/batches/:id/clearing-file   - Clearing file (POSSIM-CLR v1, fixed width)');
+  console.log('  GET  /api/batches/:id/iso8583/packed  - 0500/0510 per currency, binary packed\n');
   console.log('🧰 SUPPORT TOOLS:');
   console.log('  GET  /api/faults                      - Fault catalogue (opt-in "fault" on /process)');
   console.log('  POST /api/tools/emv-decode            - Decode TVR/TSI/CVM/CID/SW/TLV/DE55/APDU log');
+  console.log('  POST /api/tools/iso8583/unpack        - Unpack a binary ISO 8583 message {hex, header?}');
   console.log('  GET  /api/terminal/config             - Terminal profile (TID, MID, AIDs, CAPKs, limits)');
   console.log('  PUT  /api/terminal/config             - Update the profile (partial); DELETE restores defaults\n');
   console.log('🧪 UTILITY ENDPOINTS:');

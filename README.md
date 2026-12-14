@@ -42,7 +42,7 @@ Full guide: [`lab/README.md`](lab/README.md) · Java suite: [`lab/java-tests/REA
 ## 📋 Quick Features
 
 - ✅ **EMV TLV** - 28-tag dictionary; 18 tags plus 8A emitted in DE55, including everything commonly required for an online auth (82, 9F02, 9F03, 9F27, 9F36); TVR/TSI match the APDU trace at 1st GENERATE AC (simulated values, no real cryptogram)
-- ✅ **ISO 8583** - 0100 request and 0110 response (incl. partial approval, DE39 10), 0200 refund, 0400 reversal, 0220/0230 pre-auth completion, plus a 26-field reference dictionary
+- ✅ **ISO 8583** - 0100 request and 0110 response (incl. partial approval, DE39 10), 0200 refund, 0400 reversal, 0220/0230 pre-auth completion, plus a 26-field reference dictionary; every message also available binary packed (BCD, binary bitmaps, LLVAR/LLLVAR, length header) with an unpack tool
 - ✅ **Test Cards** - 4 approval brands, 4 decline codes (05, 41, 51, 54) and a prepaid card for partial approvals (10)
 - ✅ **Restaurant pre-auth + tip** - Opt-in `capture_mode: "preauth"` opens a tab (AUTHORIZED); `POST /:id/capture` adds the tip (0220/0230, DE54) within a 20% tolerance; void before capture, refund after
 - ✅ **Split tender + partial approval** - `POST /api/orders` opens a check; pay it with several cards and/or cash (`/orders/:id/tenders`), with change due on cash; opt-in `partial_auth` approves a prepaid card for its balance (DE39 10) and the rest goes on another tender; void an unpaid order (0400 per card tender)
@@ -387,7 +387,31 @@ node tools/emv-decode.js tlv 770F9F2701409F360200019F3403410302
 node tools/emv-decode.js de55 <hex>
 node tools/emv-decode.js log customer-logcat.txt        # finds non-9000 SWs, missing responses, TVR bits
 node tools/emv-decode.js trace <transaction_id> --save trace.log
+node tools/emv-decode.js iso <hex>                       # unpack a binary ISO 8583 message (POSSIM-BIN v1)
 ```
+
+### Binary ISO 8583 Packing (POSSIM-BIN v1)
+```bash
+GET  /api/transactions/{id}/iso8583/packed   # every stored message: 0100, 0110, 0220/0230, 0200s, 0400
+GET  /api/batches/{id}/iso8583/packed        # 0500/0510 per currency (secondary bitmap)
+# each: { role, mti, length, header_hex, packed_hex, layout: [{ de, format, offset, prefix_hex, value_hex, bytes }] }
+POST /api/tools/iso8583/unpack  { "hex": "00BD0100...", "header": true }   # header optional: detected
+# 200: { mti, bitmap, secondary_bitmap, fields, length, layout } | 400: { error, de, offset }
+```
+| Element | Packing |
+|---|---|
+| Length header | 2 bytes binary, big-endian (message length without the header) |
+| MTI, fixed n (DE3 4 11 12 13 15 22 49 50 74 76 86 88) | BCD; odd lengths left-padded `0` (DE22 `051` → `00 51`) |
+| Bitmaps | 8 bytes binary each; secondary only when bit 1 is set (0500/0510) |
+| DE2 n..19 LLVAR | 1-byte BCD digit count + BCD; masked digits → `F` nibbles; odd counts right-padded `F` |
+| DE37 38 39 41 42 | ASCII (DE39 is an2: the ARC `Z3` isn't numeric) |
+| DE54 ans..120 / DE55 b..255 | LLLVAR: 2-byte BCD length + ASCII / raw TLV bytes |
+| DE97 x+n16 | `C`/`D` in ASCII + n16 BCD |
+
+- Computed on request from the stored messages. Nothing new is stored, and `hex_message` (ASCII hex,
+  no length prefixes) is unchanged.
+- PCI: DE2 is stored truncated, so the packed DE2 is `16 411111FFFFFF1111`. A full PAN never appears.
+- A simulator profile modelled on the ISO 8583:1987 binary layout, not a network specification.
 
 ### Entry Modes (opt-in)
 ```bash
@@ -473,6 +497,7 @@ GET  /api/transactions/history               # Transaction list
 GET  /api/transactions/:id                   # Transaction details
 GET  /api/transactions/:id/emv                # EMV tag data
 GET  /api/transactions/:id/iso8583           # ISO 8583 data
+GET  /api/transactions/:id/iso8583/packed    # Every message of it, binary packed (POSSIM-BIN v1)
 POST /api/transactions/:id/refund            # Refund (full or partial)
 GET  /api/transactions/:id/refunds           # Refunds recorded + remaining amount
 POST /api/transactions/:id/reversal          # Reverse an APPROVED auth with no refunds, or void an AUTHORIZED tab (0400)
@@ -493,10 +518,12 @@ POST /api/batches/close                      # Close the batch {merchant_id?}: t
 GET  /api/batches                            # Closed batches (?merchant_id=)
 GET  /api/batches/:id                        # Batch with items
 GET  /api/batches/:id/clearing-file          # Clearing file (POSSIM-CLR v1)
+GET  /api/batches/:id/iso8583/packed         # 0500/0510, binary packed
 
 # Support tools
 GET  /api/faults                             # Fault catalogue (opt-in "fault" on /process)
 POST /api/tools/emv-decode                   # Decode TVR/TSI/CVM/CID/SW/TLV/DE55/APDU log
+POST /api/tools/iso8583/unpack               # Unpack a binary ISO 8583 message (POSSIM-BIN v1)
 GET  /api/terminal/config                    # Terminal profile; PUT updates, DELETE restores defaults
 
 # Utilities

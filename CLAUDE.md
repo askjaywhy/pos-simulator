@@ -56,6 +56,11 @@ page-object UI test layer for this simulator. These rules bind all of them.
   primary-only bitmap (`batch-settlement.spec.js` asserts it). Spec (18) closes a unique merchant
   per test: **never close `MERCHANT01` in a spec** (it would settle other suites' sales). Parser
   for the clearing file: `backend/clearing-file.js`.
+- **Binary packing:** `backend/iso8583-pack.js` (POSSIM-BIN v1: BCD n fields, binary bitmaps, DE2
+  LLVAR with masked digits as F nibbles, DE54/DE55 LLLVAR, 2-byte header). Packed on request from stored
+  messages via `GET /api/transactions/:id/iso8583/packed`, `GET /api/batches/:id/iso8583/packed`,
+  `POST /api/tools/iso8583/unpack`. **Never change `toHex()` / `hex_message`**: 7 specs, `SimulatorApiTest`
+  and the JSON schema pin it (`iso8583-packing.spec.js` asserts it unchanged).
 - **Lab event v3 (settlement):** `lab/services/producer.js` also polls `GET /api/batches` and publishes
   each closed batch once to `pos.settlements` (`settlement.batch.closed`), plus a new version of every
   transaction it settled (`batch_id`, `batch_no`, `settled_at`, `refunds_settled_amount`). The

@@ -1,5 +1,5 @@
 POS SIMULATOR - ARCHITECTURE
-Updated 2026-12-12 (HEAD ea16c76 + Splunk settlement panels). Source of truth: backend/server.js, backend/emv-iso8583.js.
+Updated 2026-12-12 (HEAD 2196748 + binary packing). Source of truth: backend/server.js, backend/emv-iso8583.js.
 Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable number are fixed samples.
 
 =====================================================================================
@@ -66,6 +66,7 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
   GET  /transactions/:id               stored row
   GET  /transactions/:id/emv           stored EMV data
   GET  /transactions/:id/iso8583       {iso8583: 0100, response: 0110}
+  GET  /transactions/:id/iso8583/packed every stored message (0100, 0110, 0220/0230, 0200s, 0400), binary packed
   POST /transactions/:id/refund        optional {amount}; 0200
   GET  /transactions/:id/refunds       refunds, total_refunded, remaining_amount
   POST /transactions/:id/reversal      0400, status -> REVERSED (APPROVED, or AUTHORIZED = void the tab)
@@ -82,6 +83,8 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
   POST /batches/close                  {merchant_id?} -> 201 CLOSED (totals, 0500/0510, clearing file); 422 empty
   GET  /batches, /batches/:id          closed batches; one with its items
   GET  /batches/:id/clearing-file      text/plain POSSIM-CLR v1
+  GET  /batches/:id/iso8583/packed     0500/0510 per currency, binary packed
+  POST /tools/iso8583/unpack           {hex, header?} -> fields + byte layout, or 400 {error, de, offset}
   POST /admin/reset                    clears transactions, refunds, reversals, captures, orders,
                                        card blocks, PAN tokens, batches
 
@@ -113,6 +116,12 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
 
   hex_message = MTI + primary bitmap (16 hex) + each field's ASCII as hex, in field order.
   Simplified: no LLVAR prefixes or binary packing (the lab SOAP service has a real ASCII packer).
+  Binary view (backend/iso8583-pack.js, profile POSSIM-BIN v1, computed on request from the stored
+  message; hex_message is unchanged): 2-byte binary length header; MTI and fixed n fields BCD (odd
+  lengths left-padded 0, DE22 051 -> 0051); bitmaps 8 bytes binary; DE2 LLVAR (1-byte BCD count, masked
+  digits as F nibbles, odd counts right-padded F); an/ans ASCII (DE39 an2); DE54 LLLVAR ASCII; DE55
+  LLLVAR raw bytes (2-byte BCD byte count); DE97 C/D + n16 BCD. A simulator profile modelled on the
+  1987 binary layout, not a network spec.
   Primary bitmap for DE2-DE64.                                                        DEF-008
   Secondary bitmap only when a DE65-128 field is set (0500/0510): bit 1 + 16 more hex;
   every other message keeps its primary-only bitmap and keys.

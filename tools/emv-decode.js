@@ -12,11 +12,13 @@
 //   node tools/emv-decode.js de55 9F0607A0000000031010...   (required-tag check for an online auth)
 //   node tools/emv-decode.js log path/to/logcat.txt          (C-APDU/R-APDU lines, TVR=/TSI=/CVMR=/CID=)
 //   node tools/emv-decode.js trace <transaction_id> [--api http://localhost:3001/api] [--save file.log]
+//   node tools/emv-decode.js iso 00BD01007038...   (unpack a binary ISO 8583 message, POSSIM-BIN v1)
 //   add --json to any command for raw JSON output
 
 const fs = require('fs');
 const path = require('path');
 const d = require(path.join(__dirname, '..', 'backend', 'emv-decoder.js'));
+const isoPack = require(path.join(__dirname, '..', 'backend', 'iso8583-pack.js'));
 
 const args = process.argv.slice(2);
 const flag = (name) => {
@@ -111,8 +113,15 @@ async function main() {
           save ? `\nLog saved to ${save}` : null
         ].filter((l) => l !== null).join('\n'));
       }
+      case 'iso': {
+        if (!rest[0]) throw new Error('iso: give the packed message as hex (with or without the 2-byte length header)');
+        return out(isoPack.unpack(rest.join('')), (u) => [
+          `${u.profile}  MTI ${u.mti}  ${u.length} bytes  bitmap ${u.bitmap}${u.secondary_bitmap ? ` + ${u.secondary_bitmap}` : ''}`,
+          ...u.layout.filter((l) => typeof l.de === 'number').map((l) => `  DE${String(l.de).padEnd(3)} @${String(l.offset).padStart(4)}  ${l.format.padEnd(14)} ${l.value}`),
+        ].join('\n'));
+      }
       default:
-        console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(1, 16).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+        console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(1, 17).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
         process.exitCode = cmd ? 1 : 0;
     }
   } catch (e) {
