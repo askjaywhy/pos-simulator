@@ -149,8 +149,9 @@ core specs in `tests/` and Java tests in `SimulatorApiTest`:
   since DE3/41/42 were added). Spec: `iso8583-bitmap`.
 
 Message model (2026-11-11, spec `message-model`): 0100 adds DE3/41/42; `iso8583_response` is the
-0110 (DE38/39, `8A`); refunds build a 0200; `POST /api/transactions/:id/reversal` builds a 0400
-and sets REVERSED; DE49/`5F2A` follow `currency`; DE12/13 local time; STAN sequential.
+0110 (DE38/39, `8A`); refunds build a 0200 (host answers 0210); `POST /api/transactions/:id/reversal`
+builds a 0400 and sets REVERSED. Every 0400 carries DE90 (n42, secondary bitmap) and gets a 0410
+(2026-12-14, spec `original-data-responses`); DE49/`5F2A` follow `currency`; DE12/13 local time; STAN sequential.
 
 ## Date-dependent behavior
 - Test-card expiry: one rule in `backend/test-expiry.js` (TEST_EXP env, else Dec of year + 2,

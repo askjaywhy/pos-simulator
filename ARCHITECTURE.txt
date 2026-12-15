@@ -24,8 +24,10 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
                         transactions   id, card_number_masked, card_brand, exp_date, amount,
                                        currency, merchant_id, status, response_code, auth_code,
                                        emv_tags, iso8583_message (0100), iso8583_response (0110)
-                        refunds        id, transaction_id, amount, amount_minor, iso8583_message (0200)
-                        reversals      id, transaction_id UNIQUE, amount_minor, iso8583_message (0400)
+                        refunds        id, transaction_id, amount, amount_minor, iso8583_message (0200),
+                                       iso8583_response (0210)
+                        reversals      id, transaction_id UNIQUE, amount_minor, iso8583_message (0400),
+                                       iso8583_response (0410)
                         captures       id, transaction_id UNIQUE, base_minor, tip_minor, total_minor,
                                        iso8583_message (0220), iso8583_response (0230)
                         orders         id, total_minor, currency, merchant_id, status (OPEN | PARTIALLY_PAID |
@@ -66,7 +68,7 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
   GET  /transactions/:id               stored row
   GET  /transactions/:id/emv           stored EMV data
   GET  /transactions/:id/iso8583       {iso8583: 0100, response: 0110}
-  GET  /transactions/:id/iso8583/packed every stored message (0100, 0110, 0220/0230, 0200s, 0400), binary packed
+  GET  /transactions/:id/iso8583/packed every stored message (0100, 0110, 0220/0230, 0200/0210s, 0400/0410), binary packed
   POST /transactions/:id/refund        optional {amount}; 0200
   GET  /transactions/:id/refunds       refunds, total_refunded, remaining_amount
   POST /transactions/:id/reversal      0400, status -> REVERSED (APPROVED, or AUTHORIZED = void the tab)
@@ -140,7 +142,11 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
     DE39 decision; DE55 = 8A only (e.g. 8A023030)
 
   0200 refund     DE3 200000, DE4 refund amount, new STAN, DE37 = retrieval ref of the original
-  0400 reversal   DE3 000000, DE4 original amount, new STAN, DE37 as above
+  0210 response   echoes DE2 3 4 11 12 13 37 41 49, DE38 (6 chars), DE39 00. Bitmap 703800000E808000
+  0400 reversal   DE3 000000, DE4 original amount, new STAN, DE37 as above, DE90 original data
+                  elements n42 = 0100 + orig DE11 + orig DE13 DE12 + 22 zeros (no DE7/32/33 in the 0100).
+                  Bitmap F038000008C08000 + secondary 0000004000000000
+  0410 response   echoes DE2 3 4 11 12 13 37 41 49 90, DE39 00. Bitmap F03800000A808000 + same secondary
   0220 completion DE3 000000, DE4 = base + tip, new STAN, DE37 as above, DE38 = original auth code,
                   DE39 00, DE54 = tip (only if > 0). Bitmap 703800000EC08400 (no tip ...EC08000)
   0230 response   echoes DE2 3 4 11 12 13 37 38 41 49, DE39 00. Bitmap 703800000E808000

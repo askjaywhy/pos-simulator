@@ -98,6 +98,18 @@
     {
       "key": "p8Hex",
       "value": ""
+    },
+    {
+      "key": "d9Txn",
+      "value": ""
+    },
+    {
+      "key": "d9De90",
+      "value": ""
+    },
+    {
+      "key": "d9Refund",
+      "value": ""
     }
   ],
   "item": [
@@ -4676,6 +4688,195 @@
                   "const b = pm.response.json();",
                   "pm.test('HTTP 400', () => pm.response.to.have.status(400));",
                   "pm.test('error names DE2 and the byte offset', () => { pm.expect(b.de).to.eql(2); pm.expect(b.offset).to.eql(11); pm.expect(b.error).to.match(/truncated/); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "8b Original data + host responses (DE90, 0410, 0210)",
+      "description": "Runs once per Newman run. A sale reversed: the 0400 carries DE90 (original MTI 0100 + the sale's DE11 + DE13 DE12 + two zero institution IDs, n42) with a secondary bitmap, and the host answers with a 0410 echoing DE90. A second sale refunded: the 0200 has no DE90, and the host answers with a 0210 carrying DE38 and DE39 00.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.info.iteration > 0) { pm.execution.skipRequest(); }"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "Sale to reverse",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"card_number\": \"4111111111111111\",\n  \"exp_date\": \"{{exp_date}}\",\n  \"cvv\": \"123\",\n  \"amount\": 31.00\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200, APPROVED', () => { pm.response.to.have.status(200); pm.expect(b.status).to.eql('APPROVED'); });",
+                  "const f = b.iso8583.fields;",
+                  "pm.collectionVariables.set('d9Txn', b.transaction_id);",
+                  "pm.collectionVariables.set('d9De90', '0100' + f['11'].value + f['13'].value + f['12'].value + '0'.repeat(22));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reverse it -> 0400 with DE90, 0410 response",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{d9Txn}}/reversal",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{d9Txn}}",
+                "reversal"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "const q = b.iso8583, r = b.iso8583_response || { fields: {} };",
+                  "pm.test('HTTP 200, REVERSED', () => { pm.response.to.have.status(200); pm.expect(b.status).to.eql('REVERSED'); });",
+                  "pm.test('0400 DE90 = original MTI + STAN + date/time + zero IDs', () => pm.expect(q.fields['90'].value).to.eql(pm.collectionVariables.get('d9De90')));",
+                  "pm.test('bitmap F038000008C08000, secondary 0000004000000000', () => { pm.expect(q.bitmap).to.eql('F038000008C08000'); pm.expect(q.secondary_bitmap).to.eql('0000004000000000'); });",
+                  "pm.test('0410 echoes DE11 and DE90, DE39 00', () => { pm.expect(r.mti).to.eql('0410'); pm.expect(r.fields['11'].value).to.eql(q.fields['11'].value); pm.expect(r.fields['90'].value).to.eql(q.fields['90'].value); pm.expect(r.fields['39'].value).to.eql('00'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Sale to refund",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"card_number\": \"4111111111111111\",\n  \"exp_date\": \"{{exp_date}}\",\n  \"cvv\": \"123\",\n  \"amount\": 18.00\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200, APPROVED', () => { pm.response.to.have.status(200); pm.expect(b.status).to.eql('APPROVED'); });",
+                  "pm.collectionVariables.set('d9Refund', b.transaction_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refund 4.25 -> 0200 without DE90, 0210 response",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{d9Refund}}/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{d9Refund}}",
+                "refund"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"amount\": 4.25\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "const q = b.iso8583, r = b.iso8583_response || { fields: {} };",
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('0200 has no DE90, bitmap 7038000008C08000', () => { pm.expect(q.fields).to.not.have.property('90'); pm.expect(q.bitmap).to.eql('7038000008C08000'); });",
+                  "pm.test('0210 echoes DE4 000000000425 and DE37', () => { pm.expect(r.mti).to.eql('0210'); pm.expect(r.fields['4'].value).to.eql('000000000425'); pm.expect(r.fields['37'].value).to.eql(q.fields['37'].value); });",
+                  "pm.test('0210 DE38 6 chars, DE39 00', () => { pm.expect(r.fields['38'].value).to.match(/^[0-9A-Z]{6}$/); pm.expect(r.fields['39'].value).to.eql('00'); });"
                 ]
               }
             }

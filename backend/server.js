@@ -7,7 +7,7 @@ const bodyParser = require('body-parser');
 const {
   EMVTags, ISO8583Message, EMVTransaction, isCardExpired, simNow,
   currencyNumeric, CURRENCIES, buildFollowUpMessage, additionalAmount, buildCompletionResponse,
-  retrievalRef, buildReconciliation, buildReconciliationResponse
+  buildReversalResponse, buildRefundResponse, retrievalRef, buildReconciliation, buildReconciliationResponse
 } = require('./emv-iso8583');
 const { buildClearingFile } = require('./clearing-file');
 const isoPack = require('./iso8583-pack');
@@ -99,7 +99,8 @@ function initializeDatabase() {
           amount REAL,
           amount_minor INTEGER NOT NULL,
           timestamp TEXT,
-          iso8583_message TEXT
+          iso8583_message TEXT,
+          iso8583_response TEXT
         )
       `, (err) => {
         if (err) reject(err);
@@ -113,7 +114,8 @@ function initializeDatabase() {
           transaction_id TEXT NOT NULL UNIQUE,
           amount_minor INTEGER NOT NULL,
           timestamp TEXT,
-          iso8583_message TEXT
+          iso8583_message TEXT,
+          iso8583_response TEXT
         )
       `, (err) => {
         if (err) reject(err);
@@ -716,12 +718,13 @@ function processPayment(input, res) {
                 originalTransactionId: transactionId,
                 originalFields: isoData.fields
               });
-              db.run('INSERT INTO reversals (id, transaction_id, amount_minor, timestamp, iso8583_message) VALUES (?, ?, ?, ?, ?)',
-                [reversalId, transactionId, amountMinor, new Date().toISOString(), JSON.stringify(revIso)], (errR) => {
+              const revRsp = buildReversalResponse(revIso);
+              db.run('INSERT INTO reversals (id, transaction_id, amount_minor, timestamp, iso8583_message, iso8583_response) VALUES (?, ?, ?, ?, ?, ?)',
+                [reversalId, transactionId, amountMinor, new Date().toISOString(), JSON.stringify(revIso), JSON.stringify(revRsp)], (errR) => {
                   if (errR) {
                     return res.status(500).json({ error: 'Failed to store reversal' });
                   }
-                  body.reversal = { reversal_id: reversalId, reason: 'terminal_initiated', iso8583: revIso };
+                  body.reversal = { reversal_id: reversalId, reason: 'terminal_initiated', iso8583: revIso, iso8583_response: revRsp };
                   res.json(body);
                 });
             });
@@ -860,10 +863,10 @@ app.get('/api/transactions/:id/iso8583/packed', async (req, res) => {
     add('authorization response', parse(row.iso8583_response));
     const cap = await dbGet('SELECT iso8583_message, iso8583_response FROM captures WHERE transaction_id = ?', [row.id]);
     if (cap) { add('completion (capture)', parse(cap.iso8583_message)); add('completion response', parse(cap.iso8583_response)); }
-    const refunds = await dbAll('SELECT iso8583_message FROM refunds WHERE transaction_id = ? ORDER BY timestamp, id', [row.id]);
-    for (const r of refunds) add('refund', parse(r.iso8583_message));
-    const rev = await dbGet('SELECT iso8583_message FROM reversals WHERE transaction_id = ?', [row.id]);
-    if (rev) add('reversal', parse(rev.iso8583_message));
+    const refunds = await dbAll('SELECT iso8583_message, iso8583_response FROM refunds WHERE transaction_id = ? ORDER BY timestamp, id', [row.id]);
+    for (const r of refunds) { add('refund', parse(r.iso8583_message)); add('refund response', parse(r.iso8583_response)); }
+    const rev = await dbGet('SELECT iso8583_message, iso8583_response FROM reversals WHERE transaction_id = ?', [row.id]);
+    if (rev) { add('reversal', parse(rev.iso8583_message)); add('reversal response', parse(rev.iso8583_response)); }
     res.json({ transaction_id: row.id, profile: isoPack.PROFILE, messages });
   } catch (e) {
     if (e instanceof isoPack.PackError) return res.status(500).json({ error: `Could not pack a stored message: ${e.message}` });
@@ -931,8 +934,10 @@ app.post('/api/transactions/:id/refund', (req, res) => {
             originalTransactionId: row.id,
             originalFields: JSON.parse(row.iso8583_message).fields
           });
-          db.run('INSERT INTO refunds (id, transaction_id, amount, amount_minor, timestamp, iso8583_message) VALUES (?, ?, ?, ?, ?, ?)',
-            [refundId, row.id, requestedMinor / 100, requestedMinor, timestamp, JSON.stringify(iso)], (err3) => {
+          // 0210 from the host; DE38 = the refund's approval code (first 6 of its id, as the 0110 uses the sale's)
+          const rsp = buildRefundResponse(iso, refundId.replace(/[^0-9a-zA-Z]/g, '').slice(0, 6).toUpperCase());
+          db.run('INSERT INTO refunds (id, transaction_id, amount, amount_minor, timestamp, iso8583_message, iso8583_response) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            [refundId, row.id, requestedMinor / 100, requestedMinor, timestamp, JSON.stringify(iso), JSON.stringify(rsp)], (err3) => {
               if (err3) return reply(500, { error: 'Failed to store refund' });
               const leftMinor = remainingMinor - requestedMinor;
               reply(200, {
@@ -943,7 +948,8 @@ app.post('/api/transactions/:id/refund', (req, res) => {
                 remaining_amount: leftMinor / 100,
                 status: leftMinor === 0 ? 'REFUNDED' : 'PARTIALLY_REFUNDED',
                 timestamp,
-                iso8583: iso
+                iso8583: iso,
+                iso8583_response: rsp
               });
             });
         });
@@ -975,14 +981,16 @@ app.get('/api/transactions/:id/refunds', (req, res) => {
     if (!row) return res.status(404).json({ error: 'Transaction not found' });
     refundableMinor(row, (errC, baseMinor) => {
     if (errC) return res.status(500).json({ error: 'Database error' });
-    db.all('SELECT id, amount, amount_minor, timestamp, iso8583_message FROM refunds WHERE transaction_id = ? ORDER BY timestamp',
+    db.all('SELECT id, amount, amount_minor, timestamp, iso8583_message, iso8583_response FROM refunds WHERE transaction_id = ? ORDER BY timestamp',
       [row.id], (err2, refunds) => {
         if (err2) return res.status(500).json({ error: 'Database error' });
         const refundedMinor = refunds.reduce((t, r) => t + r.amount_minor, 0);
         res.json({
           transaction_id: row.id,
-          refunds: refunds.map(({ id, amount, timestamp, iso8583_message }) => ({
-            refund_id: id, amount, timestamp, iso8583: iso8583_message ? JSON.parse(iso8583_message) : null
+          refunds: refunds.map(({ id, amount, timestamp, iso8583_message, iso8583_response }) => ({
+            refund_id: id, amount, timestamp,
+            iso8583: iso8583_message ? JSON.parse(iso8583_message) : null,
+            iso8583_response: iso8583_response ? JSON.parse(iso8583_response) : null
           })),
           total_refunded: refundedMinor / 100,
           remaining_amount: (baseMinor - refundedMinor) / 100
@@ -1039,8 +1047,9 @@ app.post('/api/transactions/:id/reversal', (req, res) => {
           originalFields: JSON.parse(row.iso8583_message).fields
         });
 
-        db.run('INSERT INTO reversals (id, transaction_id, amount_minor, timestamp, iso8583_message) VALUES (?, ?, ?, ?, ?)',
-          [reversalId, row.id, amountMinor, timestamp, JSON.stringify(iso)], (err3) => {
+        const rsp = buildReversalResponse(iso);
+        db.run('INSERT INTO reversals (id, transaction_id, amount_minor, timestamp, iso8583_message, iso8583_response) VALUES (?, ?, ?, ?, ?, ?)',
+          [reversalId, row.id, amountMinor, timestamp, JSON.stringify(iso), JSON.stringify(rsp)], (err3) => {
             if (err3) return reply(500, { error: 'Failed to store reversal' });
             db.run("UPDATE transactions SET status = 'REVERSED' WHERE id = ?", [row.id], (err4) => {
               if (err4) return reply(500, { error: 'Failed to update transaction' });
@@ -1051,7 +1060,8 @@ app.post('/api/transactions/:id/reversal', (req, res) => {
                 amount: amountMinor / 100,
                 status: 'REVERSED',
                 timestamp,
-                iso8583: iso
+                iso8583: iso,
+                iso8583_response: rsp
               });
             });
           });
@@ -1392,11 +1402,12 @@ app.post('/api/orders/:id/void', (req, res) => {
         originalFields: JSON.parse(row.iso8583_message).fields
       });
       const reversalId = uuidv4();
-      await dbRun('INSERT INTO reversals (id, transaction_id, amount_minor, timestamp, iso8583_message) VALUES (?, ?, ?, ?, ?)',
-        [reversalId, row.id, amountMinor, timestamp, JSON.stringify(iso)]);
+      const rsp = buildReversalResponse(iso);
+      await dbRun('INSERT INTO reversals (id, transaction_id, amount_minor, timestamp, iso8583_message, iso8583_response) VALUES (?, ?, ?, ?, ?, ?)',
+        [reversalId, row.id, amountMinor, timestamp, JSON.stringify(iso), JSON.stringify(rsp)]);
       await dbRun("UPDATE transactions SET status = 'REVERSED' WHERE id = ?", [row.id]);
       await dbRun("UPDATE order_tenders SET status = 'REVERSED' WHERE id = ?", [t.id]);
-      reversals.push({ tender_id: t.id, transaction_id: row.id, reversal_id: reversalId, amount: amountMinor / 100, iso8583: iso });
+      reversals.push({ tender_id: t.id, transaction_id: row.id, reversal_id: reversalId, amount: amountMinor / 100, iso8583: iso, iso8583_response: rsp });
     }
     await dbRun("UPDATE orders SET status = 'VOIDED', updated_at = ? WHERE id = ?", [timestamp, order.id]);
     reply(200, { success: true, order: await orderSummary(order.id), reversals });

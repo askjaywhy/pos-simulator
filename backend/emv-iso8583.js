@@ -60,6 +60,7 @@ const ISO8583_FIELDS = {
   '76':  { name: 'Debits, Number', type: 'numeric', length: 10, category: 'Settlement' },
   '86':  { name: 'Credits, Amount', type: 'numeric', length: 16, category: 'Settlement' },
   '88':  { name: 'Debits, Amount', type: 'numeric', length: 16, category: 'Settlement' },
+  '90':  { name: 'Original Data Elements', type: 'numeric', length: 42, category: 'Reversal' },
   '95':  { name: 'Terminal Verification Results', type: 'binary', length: 5, category: 'Security' },
   '99':  { name: 'Transaction PIN Data', type: 'binary', length: 8, category: 'Security' },
   '100': { name: 'Receiving Institution Identification Code', type: 'numeric', length: 11, category: 'Institutional' },
@@ -706,7 +707,20 @@ function messageData(message) {
 // map ({ '2': { value }, ... }); its DE2 is already truncated, so the follow-up never sees a full
 // PAN. DE37 links to the original. extraFields (optional, e.g. DE38/DE39/DE54 on a 0220) adds
 // fields; without it the 0200/0400 output is unchanged.
-function buildFollowUpMessage({ mti, processingCode, amountMinor, originalTransactionId, originalFields, extraFields = null, now = new Date() }) {
+// DE90 Original Data Elements, n42: original MTI (n4) + original STAN (n6) + original transmission
+// date/time (n10) + acquiring institution ID (n11) + forwarding institution ID (n11).
+// Simulator convention: the 0100 carries no DE7, DE32 or DE33, so the date/time is DE13 + DE12
+// (MMDDhhmmss) and both institution IDs are zeros. Built on every 0400 (buildFollowUpMessage).
+function originalDataElements(originalFields, originalMti = '0100') {
+  const value = (de) => (originalFields && originalFields[de] ? String(originalFields[de].value) : '');
+  return String(originalMti).padStart(4, '0')
+    + value('11').padStart(6, '0')
+    + value('13').padStart(4, '0') + value('12').padStart(6, '0')
+    + '0'.repeat(11)
+    + '0'.repeat(11);
+}
+
+function buildFollowUpMessage({ mti, processingCode, amountMinor, originalTransactionId, originalFields, originalMti = '0100', extraFields = null, now = new Date() }) {
   const value = (de) => (originalFields && originalFields[de] ? originalFields[de].value : undefined);
   const stamp = localStamp(now);
   const msg = new ISO8583Message();
@@ -719,6 +733,7 @@ function buildFollowUpMessage({ mti, processingCode, amountMinor, originalTransa
   msg.setField('13', stamp.mmdd);
   msg.setField('37', retrievalRef(originalTransactionId));
   for (const de of ['41', '42', '49']) if (value(de)) msg.setField(de, value(de));
+  if (mti === '0400') msg.setField('90', originalDataElements(originalFields, originalMti));
   if (extraFields) {
     for (const [de, v] of Object.entries(extraFields)) if (v !== undefined && v !== null && v !== '') msg.setField(de, v);
   }
@@ -745,6 +760,30 @@ function buildCompletionResponse(completion, responseCode = '00') {
   }
   msg.setField('39', responseCode);
   return messageData(msg);
+}
+
+// Response to a follow-up request: echoes the listed DEs that the request carries, adds DE39
+// (and DE38 when given).
+function echoResponse(mti, request, echo, responseCode, authId) {
+  const msg = new ISO8583Message();
+  msg.setMTI(mti);
+  for (const de of echo) {
+    const f = request.fields[de];
+    if (f && f.value) msg.setField(de, f.value);
+  }
+  if (authId) msg.setField('38', String(authId).slice(0, 6).padEnd(6, '0'));
+  msg.setField('39', responseCode);
+  return messageData(msg);
+}
+
+// 0410: response to a 0400 reversal. Echoes DE2 3 4 11 12 13 37 41 49 90; DE39.
+function buildReversalResponse(reversal, responseCode = '00') {
+  return echoResponse('0410', reversal, ['2', '3', '4', '11', '12', '13', '37', '41', '49', '90'], responseCode, null);
+}
+
+// 0210: response to a 0200 refund. Echoes DE2 3 4 11 12 13 37 41 49; DE38 approval code; DE39.
+function buildRefundResponse(refund, approvalCode, responseCode = '00') {
+  return echoResponse('0210', refund, ['2', '3', '4', '11', '12', '13', '37', '41', '49'], responseCode, approvalCode);
 }
 
 // 0500 reconciliation request for one batch and one currency, and its 0510 response.
@@ -800,6 +839,9 @@ module.exports = {
   buildFollowUpMessage,
   additionalAmount,
   buildCompletionResponse,
+  buildReversalResponse,
+  buildRefundResponse,
+  originalDataElements,
   GRATUITY_AMOUNT_TYPE,
   CARD_AIP,
   atcFromStan,

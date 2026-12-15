@@ -41,6 +41,7 @@ const SPEC = {
   76: { format: 'n',   len: 10,  prefix: 0 },
   86: { format: 'n',   len: 16,  prefix: 0 },
   88: { format: 'n',   len: 16,  prefix: 0 },
+  90: { format: 'n',   len: 42,  prefix: 0 },
   97: { format: 'xn',  len: 16,  prefix: 0 },
 };
 

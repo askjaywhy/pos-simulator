@@ -22,6 +22,7 @@ Black-box API tests for the simulator backend (`:3001`). Same endpoints as the P
 | 6 Card blocks (C1) | first iteration only | Visa `4242424242424242`: sale 00; block it by `transaction_id` → 201 (masked card, no token, no PAN); sale → DECLINED 59 (DE39 `59`, no DE38, `8A` `3539`); block again 409; release 200; sale 00; release again 409 |
 | 7 Batch close + settlement | first iteration only | its own merchant (`NEWMAN-<time>`): Visa 50 (refund 5), MC 20, Discover 9 reversed; preview (3 items, net 65.00); close → batch 1, 0500 bitmap `803A000000C04000` + secondary `0050050080000000`, DE97 `C…6500`, 0510 DE39 00; clearing file (120-char records, `HDDDTF`, hash total 7500); reversal of the settled sale 422; refund 1.00 → batch 2, DE97 `D…100`; close again 422 |
 | 8 Binary packing (POSSIM-BIN v1) | first iteration only | chip sale; `GET /transactions/:id/iso8583/packed` → 0100/0110, length header = byte count, `0100` + bitmap `7038040002C08200` as raw bytes, DE2 `16` + `411111FFFFFF1111` (masked digits as F nibbles), DE4 BCD, DE22 `0051`, DE55 LLLVAR prefix = byte count; unpack the 0100 → DE2 truncated, DE4, DE22 back; truncated message → 400 naming DE2 at offset 11 |
+| 8b Original data + host responses (DE90, 0410, 0210) | first iteration only | sale reversed: 0400 DE90 = `0100` + the sale's DE11 + DE13 DE12 + 22 zeros, bitmap `F038000008C08000` + secondary `0000004000000000`, 0410 echoes DE11 and DE90 with DE39 `00`; second sale refunded 4.25: 0200 without DE90 (bitmap `7038000008C08000`), 0210 echoes DE4 and DE37 with a 6-char DE38 and DE39 `00` |
 | 3 Negatives | first iteration only | missing fields, amount 0 / -5 / 0.001, Luhn, expiry month and format, JPY, unknown fault, unknown entry_mode, invalid terminal-config PUT (all-or-nothing), unknown id |
 | 9 Teardown | every iteration | `DELETE /terminal/config` |
 
@@ -31,10 +32,10 @@ Every request also checks: response under 2 s, and no full test PAN anywhere in 
 
 ```powershell
 cd tests
-npm run test:newman        # 8 iterations, 129 requests, 646 assertions, exit 0 (card matrix skipped)
+npm run test:newman        # 8 iterations, 133 requests, 664 assertions, exit 0 (card matrix skipped)
 ```
 
-In the Postman app: Import the collection and environment, select **POS local**, then **Run** with **Iteration data = None** and **Iterations = 1**. The card matrix folder covers all 8 cards (96 requests, 494 assertions in all). Datasets / Iteration data need a paid Postman plan; Newman with `cards.csv` is free and is what CI and Jenkins run.
+In the Postman app: Import the collection and environment, select **POS local**, then **Run** with **Iteration data = None** and **Iterations = 1**. The card matrix folder covers all 8 cards (100 requests, 512 assertions in all). Datasets / Iteration data need a paid Postman plan; Newman with `cards.csv` is free and is what CI and Jenkins run.
 
 ## Rules
 

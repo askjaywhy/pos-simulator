@@ -263,7 +263,7 @@ test.describe('Batch settlement', () => {
     expect((await post(request, '/batches/close', { merchant_id: 'X'.repeat(41) })).status()).toBe(400);
   });
 
-  test('existing message bitmaps are unchanged and carry no secondary bitmap', async ({ request }) => {
+  test('0100/0110/0200 bitmaps are unchanged with no secondary bitmap; the 0400 carries DE90', async ({ request }) => {
     const m = merchant();
     const sale = await pay(request, m, CARDS.VISA, 20);
     const iso = await (await request.get(`${API}/transactions/${sale.transaction_id}/iso8583`)).json();
@@ -276,7 +276,9 @@ test.describe('Batch settlement', () => {
     expect(refund.iso8583).not.toHaveProperty('secondary_bitmap');
     const other = await pay(request, m, CARDS.VISA, 20);
     const rev = await (await post(request, `/transactions/${other.transaction_id}/reversal`)).json();
-    expect(rev.iso8583.bitmap).toBe('7038000008C08000');
+    // DE90 (original data elements) sets bit 1 and the secondary bitmap on every 0400
+    expect(rev.iso8583.bitmap).toBe('F038000008C08000');
+    expect(rev.iso8583.secondary_bitmap).toBe('0000004000000000');
   });
 
   test('the ISO 8583 dictionary includes the settlement fields', async ({ request }) => {

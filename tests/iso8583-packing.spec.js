@@ -113,13 +113,13 @@ test.describe('Packed messages from the simulator (API)', () => {
     expect(u.fields['55']).toBeUndefined();
   });
 
-  test('tab captured with a tip, refunded twice: 0100, 0110, 0220 (DE54), 0230, 0200, 0200 in order', async ({ request }) => {
+  test('tab captured with a tip, refunded twice: 0100, 0110, 0220 (DE54), 0230, 0200, 0210, 0200, 0210 in order', async ({ request }) => {
     const t = await pay(request, { amount: 50, capture_mode: 'preauth' });
     expect((await request.post(`${API}/transactions/${t.transaction_id}/capture`, { data: { tip_amount: 8.5 } })).status()).toBe(200);
     expect((await request.post(`${API}/transactions/${t.transaction_id}/refund`, { data: { amount: 10 } })).status()).toBe(200);
     expect((await request.post(`${API}/transactions/${t.transaction_id}/refund`, { data: { amount: 5 } })).status()).toBe(200);
     const p = await packed(request, t.transaction_id);
-    expect(p.messages.map((m) => m.mti)).toEqual(['0100', '0110', '0220', '0230', '0200', '0200']);
+    expect(p.messages.map((m) => m.mti)).toEqual(['0100', '0110', '0220', '0230', '0200', '0210', '0200', '0210']);
     const c = p.messages[2];
     expect(layoutOf(c, 4).value_hex).toBe('000000005850');
     expect(layoutOf(c, 54).prefix_hex).toBe('0020');
@@ -129,12 +129,12 @@ test.describe('Packed messages from the simulator (API)', () => {
     }
   });
 
-  test('reversal and a host timeout: the 0400 is packed; a timeout has no 0110', async ({ request }) => {
+  test('reversal and a host timeout: the 0400 and its 0410 are packed; a timeout has no 0110', async ({ request }) => {
     const t = await pay(request, {});
     expect((await request.post(`${API}/transactions/${t.transaction_id}/reversal`)).status()).toBe(200);
-    expect((await packed(request, t.transaction_id)).messages.map((m) => m.mti)).toEqual(['0100', '0110', '0400']);
+    expect((await packed(request, t.transaction_id)).messages.map((m) => m.mti)).toEqual(['0100', '0110', '0400', '0410']);
     const to = await pay(request, { fault: 'host_timeout' });
-    expect((await packed(request, to.transaction_id)).messages.map((m) => m.mti)).toEqual(['0100', '0400']);
+    expect((await packed(request, to.transaction_id)).messages.map((m) => m.mti)).toEqual(['0100', '0400', '0410']);
     const term = await pay(request, { fault: 'app_not_found' });
     expect((await packed(request, term.transaction_id)).messages).toEqual([]);
   });

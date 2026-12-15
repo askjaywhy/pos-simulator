@@ -33,7 +33,7 @@ The fraud scenarios found **1 more, across systems** (C1, **fixed**): a card blo
 ```powershell
 cd lab
 .\Start-Lab.ps1                                   # Kafka, Postgres, Splunk, risk service
-docker compose run --rm java-tests                # REST Assured + Cucumber + Selenium + SOAP (108 tests)
+docker compose run --rm java-tests                # REST Assured + Cucumber + Selenium + SOAP (109 tests)
 docker compose run --rm --build fraud-scenarios   # fraud & chargeback suite (44 checks)
 docker compose run --rm verify                    # pipeline source-to-target check
 ```
@@ -42,7 +42,7 @@ Full guide: [`lab/README.md`](lab/README.md) · Java suite: [`lab/java-tests/REA
 ## 📋 Quick Features
 
 - ✅ **EMV TLV** - 28-tag dictionary; 18 tags plus 8A emitted in DE55, including everything commonly required for an online auth (82, 9F02, 9F03, 9F27, 9F36); TVR/TSI match the APDU trace at 1st GENERATE AC (simulated values, no real cryptogram)
-- ✅ **ISO 8583** - 0100 request and 0110 response (incl. partial approval, DE39 10), 0200 refund, 0400 reversal, 0220/0230 pre-auth completion, plus a 26-field reference dictionary; every message also available binary packed (BCD, binary bitmaps, LLVAR/LLLVAR, length header) with an unpack tool
+- ✅ **ISO 8583** - 0100 request and 0110 response (incl. partial approval, DE39 10), 0200 refund with its 0210, 0400 reversal carrying DE90 (original data elements) with its 0410, 0220/0230 pre-auth completion, plus a 34-field reference dictionary; every message also available binary packed (BCD, binary bitmaps, LLVAR/LLLVAR, length header) with an unpack tool
 - ✅ **Test Cards** - 4 approval brands, 4 decline codes (05, 41, 51, 54) and a prepaid card for partial approvals (10)
 - ✅ **Restaurant pre-auth + tip** - Opt-in `capture_mode: "preauth"` opens a tab (AUTHORIZED); `POST /:id/capture` adds the tip (0220/0230, DE54) within a 20% tolerance; void before capture, refund after
 - ✅ **Split tender + partial approval** - `POST /api/orders` opens a check; pay it with several cards and/or cash (`/orders/:id/tenders`), with change due on cash; opt-in `partial_auth` approves a prepaid card for its balance (DE39 10) and the rest goes on another tender; void an unpaid order (0400 per card tender)
@@ -200,12 +200,22 @@ in-process, so concurrent refunds can't both pass the cap. Each refund builds a 
 ### Reverse a Transaction
 ```bash
 POST /api/transactions/{id}/reversal
-# 200: { success, original_transaction_id, reversal_id, amount, status: REVERSED, timestamp, iso8583 (0400) }
+# 200: { success, original_transaction_id, reversal_id, amount, status: REVERSED, timestamp,
+#        iso8583 (0400 with DE90), iso8583_response (0410) }
 # 404 unknown id | 422 not APPROVED / AUTHORIZED (incl. already reversed; CAPTURED: refund instead)
 # 409 the transaction has refunds
 ```
 A reversed transaction can't be refunded. Reversing an AUTHORIZED pre-auth voids the tab (0400 at the
 authorized amount).
+
+Every 0400 (reversal, tab void, order void, terminal-initiated after a fault) carries **DE90 Original
+Data Elements** (n42): original MTI `0100` + the original's DE11 + its DE13 DE12 (MMDDhhmmss) + acquiring
+and forwarding institution IDs as zeros. The 0100 has no DE7 / DE32 / DE33, so the local date/time and
+zeros stand in (simulator convention). Bit 90 sets the secondary bitmap: `F038000008C08000` +
+`0000004000000000`. The host answers with a **0410** that echoes DE2 3 4 11 12 13 37 41 49 90 + DE39 `00`.
+A refund 0200 has no DE90 (it is a new transaction, linked by DE37); its **0210** echoes DE2 3 4 11 12
+13 37 41 49 + DE38 (6-char approval code) + DE39 `00`, returned as `iso8583_response` and by
+`GET /transactions/{id}/refunds`.
 
 ### Restaurant Pre-auth and Tip (opt-in)
 ```bash
@@ -363,7 +373,7 @@ final TSI adds issuer authentication (`F800`), and post-online TVR bits (e.g. is
 GET  /api/faults                                    # catalogue: name, stage, description, expected
 POST /api/transactions/process  { ..., "fault": "host_timeout" }
 # Extra keys on fault requests only: fault { name, applied, description, note }, apdu_trace,
-# and reversal { reversal_id, reason, iso8583 (0400) } when the terminal must reverse.
+# and reversal { reversal_id, reason, iso8583 (0400, DE90), iso8583_response (0410) } when the terminal must reverse.
 ```
 | Fault | Result |
 |---|---|
@@ -392,7 +402,7 @@ node tools/emv-decode.js iso <hex>                       # unpack a binary ISO 8
 
 ### Binary ISO 8583 Packing (POSSIM-BIN v1)
 ```bash
-GET  /api/transactions/{id}/iso8583/packed   # every stored message: 0100, 0110, 0220/0230, 0200s, 0400
+GET  /api/transactions/{id}/iso8583/packed   # every stored message: 0100, 0110, 0220/0230, 0200/0210s, 0400/0410
 GET  /api/batches/{id}/iso8583/packed        # 0500/0510 per currency (secondary bitmap)
 # each: { role, mti, length, header_hex, packed_hex, layout: [{ de, format, offset, prefix_hex, value_hex, bytes }] }
 POST /api/tools/iso8583/unpack  { "hex": "00BD0100...", "header": true }   # header optional: detected
@@ -401,8 +411,8 @@ POST /api/tools/iso8583/unpack  { "hex": "00BD0100...", "header": true }   # hea
 | Element | Packing |
 |---|---|
 | Length header | 2 bytes binary, big-endian (message length without the header) |
-| MTI, fixed n (DE3 4 11 12 13 15 22 49 50 74 76 86 88) | BCD; odd lengths left-padded `0` (DE22 `051` → `00 51`) |
-| Bitmaps | 8 bytes binary each; secondary only when bit 1 is set (0500/0510) |
+| MTI, fixed n (DE3 4 11 12 13 15 22 49 50 74 76 86 88 90) | BCD; odd lengths left-padded `0` (DE22 `051` → `00 51`) |
+| Bitmaps | 8 bytes binary each; secondary only when bit 1 is set (0400/0410 for DE90, 0500/0510) |
 | DE2 n..19 LLVAR | 1-byte BCD digit count + BCD; masked digits → `F` nibbles; odd counts right-padded `F` |
 | DE37 38 39 41 42 | ASCII (DE39 is an2: the ARC `Z3` isn't numeric) |
 | DE54 ans..120 / DE55 b..255 | LLLVAR: 2-byte BCD length + ASCII / raw TLV bytes |

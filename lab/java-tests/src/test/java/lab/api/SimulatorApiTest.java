@@ -493,6 +493,23 @@ class SimulatorApiTest {
     }
 
     @Test
+    @DisplayName("reversal 0400 carries DE90 from the original 0100 and the host answers with a 0410")
+    void reversalCarriesDe90And0410() {
+        Response sale = Api.pay(Cards.VISA, 26.00, MERCHANT);
+        String id = sale.path("transaction_id");
+        String de90 = "0100" + sale.path("iso8583.fields.'11'.value") + sale.path("iso8583.fields.'13'.value")
+                + sale.path("iso8583.fields.'12'.value") + "0".repeat(22);
+        given().spec(Api.pos()).when().post("/transactions/{id}/reversal", id)
+                .then().statusCode(200)
+                .body("iso8583.mti", equalTo("0400"))
+                .body("iso8583.fields.'90'.value", equalTo(de90))
+                .body("iso8583.secondary_bitmap", equalTo("0000004000000000"))
+                .body("iso8583_response.mti", equalTo("0410"))
+                .body("iso8583_response.fields.'90'.value", equalTo(de90))
+                .body("iso8583_response.fields.'39'.value", equalTo("00"));
+    }
+
+    @Test
     @DisplayName("a refunded transaction cannot be reversed (409)")
     void refundedNotReversible() {
         String id = Api.pay(Cards.VISA, 30.00, MERCHANT).path("transaction_id");
