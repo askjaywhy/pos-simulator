@@ -41,3 +41,6 @@ postman/specs/
 
 # Java test build output and reports (lab/java-tests)
 lab/java-tests/target/
+
+# lab/services lockfile (lab folders don't commit lockfiles; Docker uses npm install)
+lab/services/package-lock.json
