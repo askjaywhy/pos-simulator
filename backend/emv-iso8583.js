@@ -786,6 +786,13 @@ function buildRefundResponse(refund, approvalCode, responseCode = '00') {
   return echoResponse('0210', refund, ['2', '3', '4', '11', '12', '13', '37', '41', '49'], responseCode, approvalCode);
 }
 
+// 0110: response to an incremental 0100 (raise an open tab's hold). Echoes DE2 3 4 11 12 13 37
+// 41 42 49; DE38 = a new approval code (approvals only); DE39.
+function buildIncrementalResponse(incremental, responseCode, approvalCode) {
+  return echoResponse('0110', incremental, ['2', '3', '4', '11', '12', '13', '37', '41', '42', '49'],
+    responseCode, responseCode === '00' ? approvalCode : null);
+}
+
 // 0500 reconciliation request for one batch and one currency, and its 0510 response.
 // Simulator convention: sales are debits (DE76/DE88), refunds are credits (DE74/DE86).
 // DE97 = debits - credits, signed: C = net amount due to the merchant, D = net owed by it.
@@ -841,6 +848,7 @@ module.exports = {
   buildCompletionResponse,
   buildReversalResponse,
   buildRefundResponse,
+  buildIncrementalResponse,
   originalDataElements,
   GRATUITY_AMOUNT_TYPE,
   CARD_AIP,

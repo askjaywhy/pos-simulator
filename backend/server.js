@@ -7,7 +7,7 @@ const bodyParser = require('body-parser');
 const {
   EMVTags, ISO8583Message, EMVTransaction, isCardExpired, simNow,
   currencyNumeric, CURRENCIES, buildFollowUpMessage, additionalAmount, buildCompletionResponse,
-  buildReversalResponse, buildRefundResponse, retrievalRef, buildReconciliation, buildReconciliationResponse
+  buildReversalResponse, buildRefundResponse, buildIncrementalResponse, maskPan, retrievalRef, buildReconciliation, buildReconciliationResponse
 } = require('./emv-iso8583');
 const { buildClearingFile } = require('./clearing-file');
 const isoPack = require('./iso8583-pack');
@@ -168,6 +168,23 @@ function initializeDatabase() {
           status TEXT NOT NULL,
           response_code TEXT,
           timestamp TEXT
+        )
+      `, (err) => {
+        if (err) reject(err);
+      });
+
+      // Incremental authorizations on an open tab (AUTHORIZED pre-auth): one row per request,
+      // approved or declined. An approval raises transactions.amount to the new authorized total.
+      db.run(`
+        CREATE TABLE IF NOT EXISTS incrementals (
+          id TEXT PRIMARY KEY,
+          transaction_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          amount_minor INTEGER NOT NULL,
+          response_code TEXT NOT NULL,
+          timestamp TEXT,
+          iso8583_message TEXT,
+          iso8583_response TEXT
         )
       `, (err) => {
         if (err) reject(err);
@@ -861,6 +878,8 @@ app.get('/api/transactions/:id/iso8583/packed', async (req, res) => {
     const add = (role, m) => { if (m && m.mti) messages.push(packOne(role, m)); };
     add('authorization request', parse(row.iso8583_message));
     add('authorization response', parse(row.iso8583_response));
+    const incs = await dbAll('SELECT iso8583_message, iso8583_response FROM incrementals WHERE transaction_id = ? ORDER BY seq', [row.id]);
+    for (const i of incs) { add('incremental request', parse(i.iso8583_message)); add('incremental response', parse(i.iso8583_response)); }
     const cap = await dbGet('SELECT iso8583_message, iso8583_response FROM captures WHERE transaction_id = ?', [row.id]);
     if (cap) { add('completion (capture)', parse(cap.iso8583_message)); add('completion response', parse(cap.iso8583_response)); }
     const refunds = await dbAll('SELECT iso8583_message, iso8583_response FROM refunds WHERE transaction_id = ? ORDER BY timestamp, id', [row.id]);
@@ -1182,6 +1201,123 @@ app.get('/api/transactions/:id/capture', (req, res) => {
       });
     });
   });
+});
+
+// ------------------------------------------------------------------------------------------------
+// Incremental authorization: raise the hold on an open tab (AUTHORIZED pre-auth).
+//   POST /api/transactions/:id/incremental  { amount }   amount = the increment, not the new total
+//   GET  /api/transactions/:id/incrementals
+// Sends an 0100 with DE4 = the increment, DE37 = the tab's retrieval ref and DE38 = its auth code
+// (simulator convention: an 0100 carrying an open tab's DE37 + DE38 is incremental; networks use
+// their own indicators). No DE55 / DE22: the card isn't present. The issuer checks an active card
+// block (59, by the stored PAN token) and the prepaid balance (51; no partial approval here).
+// An approval raises transactions.amount to the new total, so capture tolerance, a void's 0400
+// and the lab's events all use it. A decline is recorded and changes nothing.
+// ------------------------------------------------------------------------------------------------
+const MAX_DE4_MINOR = 999999999999;
+
+async function incrementalSummary(row) {
+  const incs = await dbAll('SELECT * FROM incrementals WHERE transaction_id = ? ORDER BY seq', [row.id]);
+  const totalMinor = Math.round(Number(row.amount) * 100);
+  const approvedMinor = incs.filter((i) => i.response_code === '00').reduce((t, i) => t + i.amount_minor, 0);
+  return { incs, totalMinor, originalMinor: totalMinor - approvedMinor };
+}
+
+const incrementalOut = (i) => ({
+  incremental_id: i.id,
+  seq: i.seq,
+  increment_amount: i.amount_minor / 100,
+  approved: i.response_code === '00',
+  response_code: i.response_code,
+  timestamp: i.timestamp,
+  iso8583: JSON.parse(i.iso8583_message),
+  iso8583_response: JSON.parse(i.iso8583_response)
+});
+
+app.post('/api/transactions/:id/incremental', (req, res) => {
+  withRefundLock(async (release) => {
+    const reply = (code, body) => { release(); res.status(code).json(body); };
+    try {
+      const row = await dbGet('SELECT * FROM transactions WHERE id = ?', [req.params.id]);
+      if (!row) return reply(404, { error: 'Transaction not found' });
+      if (row.status !== 'AUTHORIZED') {
+        return reply(422, { error: 'Only an open tab (AUTHORIZED) can be incremented', status: row.status });
+      }
+      const body = req.body || {};
+      const incMinor = parseAmountMinor(body.amount);
+      if (incMinor === null) {
+        return reply(400, { error: 'Invalid amount: the increment must be a positive number with at most 2 decimal places' });
+      }
+      const { incs, totalMinor, originalMinor } = await incrementalSummary(row);
+      if (totalMinor + incMinor > MAX_DE4_MINOR) {
+        return reply(400, { error: 'Invalid amount: the new authorized total does not fit DE4' });
+      }
+
+      const iso0100 = JSON.parse(row.iso8583_message);
+      const iso0110 = row.iso8583_response ? JSON.parse(row.iso8583_response) : null;
+      const de38 = iso0110 && iso0110.fields['38'] ? iso0110.fields['38'].value : String(row.auth_code || '').slice(-6);
+
+      // Issuer decision: active card block -> 59; prepaid over its balance -> 51; else 00.
+      let responseCode = '00';
+      const tok = await dbGet('SELECT token FROM pan_tokens WHERE transaction_id = ?', [row.id]);
+      const block = tok ? await dbGet('SELECT id FROM card_blocks WHERE token = ? AND active = 1', [tok.token]) : null;
+      const de2 = iso0100.fields['2'] ? iso0100.fields['2'].value : '';
+      const prepaid = Object.entries(PREPAID_CARDS).find(([pan]) => maskPan(pan) === de2);
+      if (block) responseCode = '59';
+      else if (prepaid && totalMinor + incMinor > prepaid[1].balance_minor) responseCode = '51';
+
+      const id = uuidv4();
+      const seq = incs.length + 1;
+      const timestamp = new Date().toISOString();
+      const iso = buildFollowUpMessage({
+        mti: '0100',
+        processingCode: '000000',
+        amountMinor: incMinor,
+        originalTransactionId: row.id,
+        originalFields: iso0100.fields,
+        extraFields: { '38': de38 }
+      });
+      const rsp = buildIncrementalResponse(iso, responseCode, id.replace(/[^0-9a-zA-Z]/g, '').slice(0, 6).toUpperCase());
+      await dbRun('INSERT INTO incrementals (id, transaction_id, seq, amount_minor, response_code, timestamp, iso8583_message, iso8583_response) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [id, row.id, seq, incMinor, responseCode, timestamp, JSON.stringify(iso), JSON.stringify(rsp)]);
+      const approved = responseCode === '00';
+      const newTotalMinor = approved ? totalMinor + incMinor : totalMinor;
+      if (approved) await dbRun('UPDATE transactions SET amount = ? WHERE id = ?', [newTotalMinor / 100, row.id]);
+      reply(200, {
+        success: approved,
+        original_transaction_id: row.id,
+        incremental_id: id,
+        seq,
+        increment_amount: incMinor / 100,
+        original_amount: originalMinor / 100,
+        authorized_total: newTotalMinor / 100,
+        status: 'AUTHORIZED',
+        response_code: responseCode,
+        ...(approved ? {} : { decline_reason: responseCode === '59' ? 'Card blocked (suspected fraud)' : 'Insufficient Funds' }),
+        timestamp,
+        iso8583: iso,
+        iso8583_response: rsp
+      });
+    } catch (e) {
+      reply(500, { error: 'Database error' });
+    }
+  });
+});
+
+app.get('/api/transactions/:id/incrementals', async (req, res) => {
+  try {
+    const row = await dbGet('SELECT id, amount FROM transactions WHERE id = ?', [req.params.id]);
+    if (!row) return res.status(404).json({ error: 'Transaction not found' });
+    const { incs, totalMinor, originalMinor } = await incrementalSummary(row);
+    res.json({
+      transaction_id: row.id,
+      original_amount: originalMinor / 100,
+      authorized_total: totalMinor / 100,
+      incrementals: incs.map(incrementalOut)
+    });
+  } catch (e) {
+    res.status(500).json({ error: 'Database error' });
+  }
 });
 
 // ------------------------------------------------------------------------------------------------
@@ -1846,6 +1982,7 @@ app.post('/api/admin/reset', (req, res) => {
   db.run('DELETE FROM order_tenders');
   db.run('DELETE FROM orders');
   db.run('DELETE FROM captures');
+  db.run('DELETE FROM incrementals');
   db.run('DELETE FROM reversals');
   db.run('DELETE FROM refunds');
   db.run('DELETE FROM transactions', (err) => {
@@ -1879,6 +2016,8 @@ initializeDatabase().then(() => {
   console.log('  POST /api/transactions/:id/reversal   - Reverse an APPROVED auth with no refunds, or void an AUTHORIZED tab (0400)');
   console.log('  POST /api/transactions/:id/capture    - Capture a pre-auth with optional tip (0220/0230; capture_mode preauth)');
   console.log('  GET  /api/transactions/:id/capture    - Stored capture (0220/0230)');
+  console.log('  POST /api/transactions/:id/incremental - Raise an open tab\'s hold (incremental 0100/0110)');
+  console.log('  GET  /api/transactions/:id/incrementals - Incremental authorizations of a tab');
   console.log('  POST /api/orders                      - Open a split-tender order {total_amount}');
   console.log('  POST /api/orders/:id/tenders          - Pay part of it: card (any /process options) or cash');
   console.log('  GET  /api/orders/:id                  - Order with its tenders and balance due');

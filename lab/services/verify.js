@@ -16,6 +16,8 @@
 //      close must reach the pipeline (settlement_batches / settlement_items = the host's batch,
 //      the three transactions carry its batch_id); then a refund of the settled sale settles in
 //      batch 2 as a credit, while the sale keeps batch 1 and its refunds_settled_amount grows.
+//   F. Incremental authorization: open a 30.00 tab, raise it by 12.00; both targets must show
+//      the tab still AUTHORIZED at the new authorized total (42.00) as a new version (seq 2).
 //
 // Each scenario waits until the first version is in Postgres before changing the
 // transaction, so versions are deterministic (seq 1, then seq 2).
@@ -291,8 +293,23 @@ async function scenarioSettlement() {
   check('postgres', 'v3: refunds_settled_amount', '4.00', money(v3b.value.row.refunds_settled_amount));
 }
 
+async function scenarioIncremental() {
+  const tab = await sale('30.00', { capture_mode: 'preauth' });
+  const id = tab.transaction_id;
+  console.log(`\nF. Incremental authorization ${id}  tab $30.00  ${tab.status}`);
+  await pgWhen(id, 'tab before the increment', () => true);
+  const inc = await sim('POST', `/transactions/${id}/incremental`, { amount: '12.00' });
+  console.log(`   Increment $12.00: DE39 ${inc.response_code}, authorized total $${inc.authorized_total}`);
+  const pg = await pgWhen(id, 'incremented tab', (r) => Number(r.amount) === 42);
+  console.log(`   Postgres: amount ${money(pg.value.amount)} in ${(pg.ms / 1000).toFixed(1)}s`);
+  check('postgres', 'incremental: amount (new authorized total)', '42.00', money(pg.value.amount));
+  check('postgres', 'incremental: status / seq', 'AUTHORIZED/2', `${pg.value.status}/${pg.value.seq}`);
+  const sp = await splunkWhen(id, 'incremented tab', (l) => Number(l.amount) === 42);
+  check('splunk', 'incremental: amount (latest)', '42.00', money(sp.value.latest.amount));
+}
+
 async function main() {
-  console.log('verify v7 (sale, refund, reversal, pre-auth capture, partial approval, batch settlement + event v3; Splunk parses _raw, latest by seq)');
+  console.log('verify v8 (sale, refund, reversal, pre-auth capture, partial approval, batch settlement + event v3, incremental authorization; Splunk parses _raw, latest by seq)');
   EXP = await testCardExp(POS_API);
   console.log(`test-card expiry ${EXP} (from the simulator)`);
   await scenarioSale();
@@ -300,6 +317,7 @@ async function main() {
   await scenarioPreauth();
   await scenarioPartial();
   await scenarioSettlement();
+  await scenarioIncremental();
 
   console.log('');
   console.table(results);

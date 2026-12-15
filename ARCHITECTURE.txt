@@ -30,6 +30,8 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
                                        iso8583_response (0410)
                         captures       id, transaction_id UNIQUE, base_minor, tip_minor, total_minor,
                                        iso8583_message (0220), iso8583_response (0230)
+                        incrementals   id, transaction_id, seq, amount_minor, response_code,
+                                       iso8583_message (incremental 0100), iso8583_response (0110)
                         orders         id, total_minor, currency, merchant_id, status (OPEN | PARTIALLY_PAID |
                                        PAID | VOIDED), created_at, updated_at
                         order_tenders  id, order_id, seq, tender_type (card | cash), transaction_id UNIQUE,
@@ -74,6 +76,8 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
   POST /transactions/:id/reversal      0400, status -> REVERSED (APPROVED, or AUTHORIZED = void the tab)
   POST /transactions/:id/capture       optional {amount, tip_amount}; 0220/0230, AUTHORIZED -> CAPTURED
   GET  /transactions/:id/capture       stored capture
+  POST /transactions/:id/incremental   {amount} = the increment; AUTHORIZED only; 0100/0110; approval raises amount
+  GET  /transactions/:id/incrementals  original_amount, authorized_total, incrementals
   POST /orders                         {total_amount, currency?, merchant_id?, description?} -> 201 OPEN
   POST /orders/:id/tenders             card (any /process options, via processPayment) | cash -> 201
   GET  /orders/:id                     order, tenders, paid_amount, balance_due, change_due, refunded_amount
@@ -210,7 +214,11 @@ Simulator only: not EMV- or network-certified. Cryptograms and the unpredictable
             (captured total) and refunds (credits); holds AUTHORIZED tabs and tenders of unpaid
             orders; never declines, REVERSED, TERMINATED or fault statuses. Reversal of a settled
             sale: 422 "settled; refund it instead". Clearing file POSSIM-CLR v1 (backend/clearing-file.js).
-  Capture, tenders, order voids and batch closes share the same lock.
+  Incremental auth (open tab): 0100 with DE4 = increment, DE37 + DE38 of the tab, no DE55/DE22
+            (bitmap 703800000CC08000); 0110 echoes + new DE38 / DE39 (703800000EC08000, decline
+            ...0AC08000). Block -> 59, prepaid over 25.00 -> 51, else 00. An approval sets the tab's
+            amount to the new total (capture tolerance, void 0400, lab events follow it).
+  Capture, increments, tenders, order voids and batch closes share the same lock.
   Both run through one in-process lock, so concurrent requests can't both pass the checks.
 
 =====================================================================================

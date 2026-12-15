@@ -28,6 +28,12 @@ settled item) and a new version of each transaction it settled, carrying `batch_
 so a sale can sit in batch 1 while a later refund of it settles in batch 2. An unsettled
 transaction's fingerprint is unchanged from v2, so upgrading the producer republishes nothing.
 
+**Incremental authorization:** when the simulator raises an open tab's hold, the tab's `amount`
+changes and the producer publishes a new version (still `AUTHORIZED`) with the new authorized total;
+Postgres updates `amount` (the upsert keeps the newest `seq`). The fingerprint only gains the amount
+once it differs from the first published one, so upgrading the producer republishes nothing.
+`verify` scenario F checks it in Postgres and Splunk.
+
 | Target | What it keeps |
 |---|---|
 | Postgres `card_transactions` | One row per transaction at its latest version (the highest `seq` wins; a replayed older version is ignored). `amount` stays the original sale / authorized amount; `captured_amount`, `tip_amount`, `refunded_amount`, `seq`, `updated_at` show what changed; `batch_id`, `batch_no`, `settled_at`, `refunds_settled_amount` show settlement (v3) |
@@ -75,7 +81,7 @@ If scripts are blocked: `powershell -ExecutionPolicy Bypass -File .\Start-Lab.ps
 ```powershell
 docker compose run --rm traffic                    # 100 mixed transactions at 2 TPS (approvals + 51/41 declines)
 docker compose run --rm -e COUNT=500 -e TPS=10 traffic
-docker compose run --rm verify                     # source-to-target check (41): sale, refund, reversal, pre-auth capture, partial approval, batch settlement
+docker compose run --rm verify                     # source-to-target check (54): sale, refund, reversal, pre-auth capture, partial approval, batch settlement, incremental auth
 docker compose logs -f tx-producer tx-sinks        # watch messages flow
 docker exec -it pos-postgres psql -U poslab -d poslab
 .\Stop-Lab.ps1            # stop (keeps data)

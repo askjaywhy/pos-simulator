@@ -34,7 +34,8 @@ function toIsoUtc(ts) {
 // Card data is masked (last 4) by the simulator; never add a full PAN here.
 // event_version 2 (additive over v1): event_type is card.transaction on first publish and
 // card.transaction.updated on a later change; seq counts versions per transaction (1, 2, ...);
-// amount stays the original sale / authorized amount, and captured_amount / tip_amount /
+// amount is the sale / authorized amount (an incremental authorization raises an open tab's
+// amount to the new authorized total), and captured_amount / tip_amount /
 // refunded_amount carry what changed after authorization.
 // event_version 3 (additive over v2): batch_id / batch_no / settled_at name the batch that
 // settled the sale or capture (null until then); refunds_settled_amount is the total of this

@@ -8,9 +8,9 @@ The [`lab/`](lab/) folder turns the simulator into an end-to-end payments QA env
 
 | Area | What it does | Tests |
 |---|---|---|
-| **Event pipeline** | Transactions stream through **Kafka** (keyed by card) to separate **Postgres** and **Splunk** consumer groups, with at-least-once, idempotent delivery | Source-to-target reconciliation (`verify`): 51 checks across sale, refund, reversal, pre-auth capture, partial approval and batch settlement (host batch ↔ Postgres ↔ clearing file; event v3 carries each closed batch and its items to Postgres and Splunk, and tags settled transactions with `batch_id`); crash-recovery test with no loss or duplicates |
+| **Event pipeline** | Transactions stream through **Kafka** (keyed by card) to separate **Postgres** and **Splunk** consumer groups, with at-least-once, idempotent delivery | Source-to-target reconciliation (`verify`): 54 checks across sale, refund, reversal, pre-auth capture, partial approval, incremental authorization and batch settlement (host batch ↔ Postgres ↔ clearing file; event v3 carries each closed batch and its items to Postgres and Splunk, and tags settled transactions with `batch_id`); crash-recovery test with no loss or duplicates |
 | **Fraud & chargebacks** | Rules engine (velocity, high amount, lost/stolen auto-block, approvals on blocked cards), card blocks pushed to the authorization host (a blocked card declines 59), analyst review, and the full dispute lifecycle through arbitration with Visa / Mastercard / Amex / Discover reason codes | `fraud-scenarios`: 44 checks + 18 unit tests |
-| **Java test suite** | **REST Assured** API and JSON Schema contract tests, **Cucumber** BDD chargeback scenarios, **Selenium** Page Object UI tests verified against the API, plus SOAP service tests | 108 tests, all passing |
+| **Java test suite** | **REST Assured** API and JSON Schema contract tests, **Cucumber** BDD chargeback scenarios, **Selenium** Page Object UI tests verified against the API, plus SOAP service tests | 110 tests, all passing |
 | **Monitoring** | Splunk dashboards for approval rate, declines by DE39, fraud alerts, rule precision and chargeback outcomes | SQL data-quality checks |
 
 ### Defects found
@@ -33,7 +33,7 @@ The fraud scenarios found **1 more, across systems** (C1, **fixed**): a card blo
 ```powershell
 cd lab
 .\Start-Lab.ps1                                   # Kafka, Postgres, Splunk, risk service
-docker compose run --rm java-tests                # REST Assured + Cucumber + Selenium + SOAP (109 tests)
+docker compose run --rm java-tests                # REST Assured + Cucumber + Selenium + SOAP (110 tests)
 docker compose run --rm --build fraud-scenarios   # fraud & chargeback suite (44 checks)
 docker compose run --rm verify                    # pipeline source-to-target check
 ```
@@ -241,10 +241,33 @@ GET /api/transactions/{id}/capture    # stored 0220/0230; 404 before capture
   default **20**). Over it: 422 and the tab stays open.
 - **DE54** = account type `00` + amount type `44` + currency (DE49) + `C` + tip n12. Amount type `44`
   is a simulator convention for the gratuity; real networks define their own codes.
-- Not modelled: scheme-specific pre-auth / estimated-amount indicators, incremental auths, tip
-  re-adjust after capture, void after capture.
+- Not modelled: scheme-specific pre-auth / estimated-amount indicators, tip re-adjust after capture,
+  void after capture. Incremental authorizations: see below.
 - Status flow: `AUTHORIZED` → `CAPTURED` (capture) or `REVERSED` (void). Refund: `CAPTURED` only (not
   `AUTHORIZED`). The stored status stays `CAPTURED` after refunds, as `APPROVED` does for sales.
+
+### Incremental Authorization (open tabs)
+```bash
+POST /api/transactions/{id}/incremental   { "amount": 15.00 }      # the increment, not the new total
+# 200: { success, original_transaction_id, incremental_id, seq, increment_amount, original_amount,
+#        authorized_total, status: AUTHORIZED, response_code, [decline_reason], timestamp,
+#        iso8583 (0100), iso8583_response (0110) }
+# 422 not an open tab (sale, CAPTURED, REVERSED...) | 400 invalid amount / total over DE4 | 404 unknown id
+GET  /api/transactions/{id}/incrementals  # { transaction_id, original_amount, authorized_total, incrementals: [...] }
+```
+| Message | Fields |
+|---|---|
+| Incremental 0100 | DE2 (truncated), DE3 `000000`, **DE4 = the increment**, new DE11, DE12/13, **DE37 = the tab's retrieval ref, DE38 = the tab's auth code**, DE41/42/49. No DE55 / DE22 (card not present). Bitmap `703800000CC08000` |
+| 0110 | echoes DE2 3 4 11 12 13 37 41 42 49; DE38 = new approval code (approvals only); DE39. Bitmap `703800000EC08000`, decline `703800000AC08000` |
+
+- **Simulator convention:** an 0100 carrying an open tab's DE37 + DE38 is incremental. Networks flag
+  incrementals with their own indicators, which aren't modelled.
+- **Issuer:** an active card block declines **59**; the prepaid card over its 25.00 balance declines **51**
+  (no partial approval on an increment). A decline is recorded and changes nothing.
+- **An approval raises the tab's stored amount to the new authorized total**, so the capture tolerance, a
+  void's single 0400 (DE4 = total, DE90 = the original 0100) and the lab's events use it. Tabs without
+  increments behave exactly as before. Increments share the refund / capture lock.
+- Not modelled: a separate reversal per increment, estimated-amount indicators.
 
 ### Partial Approval (opt-in)
 ```bash
@@ -513,6 +536,8 @@ GET  /api/transactions/:id/refunds           # Refunds recorded + remaining amou
 POST /api/transactions/:id/reversal          # Reverse an APPROVED auth with no refunds, or void an AUTHORIZED tab (0400)
 POST /api/transactions/:id/capture           # Capture a pre-auth with optional tip (0220/0230)
 GET  /api/transactions/:id/capture           # Stored capture
+POST /api/transactions/:id/incremental       # Raise an open tab's hold (incremental 0100/0110)
+GET  /api/transactions/:id/incrementals      # Incremental authorizations of a tab
 GET  /api/transactions/:id/apdu-trace        # Card/terminal APDU trace, TVR/TSI/CVM/CID explained
 GET  /api/transactions/:id/device-log        # Trace as a logcat (threadtime) device log
 GET  /api/field55/inspect?scheme=visa        # Sample DE55 / ISO message, no transaction

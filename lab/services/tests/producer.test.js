@@ -203,3 +203,24 @@ test('pollOnce: a closed batch is published once to pos.settlements, with the v3
     global.fetch = realFetch;
   }
 });
+
+test('incremental authorization: a raised tab amount publishes seq 2 with the new amount, once', () => {
+  const tab = (amount) => row({ status: 'AUTHORIZED', amount });
+  const state = applyPublished(new Map(), planPublish([tab(40)], new Map()));
+  assert.equal(state.get('t1').first_amount, 40);
+  assert.equal(state.get('t1').fp, 'AUTHORIZED||0.00', 'an unincremented tab keeps its v2 fingerprint');
+  const plan = planPublish([tab(48)], state);
+  assert.equal(plan.length, 1);
+  assert.deepEqual([plan[0].seq, plan[0].eventType, toEvent(plan[0].row, plan[0]).amount], [2, 'card.transaction.updated', 48]);
+  applyPublished(state, plan);
+  assert.equal(state.get('t1').first_amount, 40, 'the first amount is carried forward');
+  assert.deepEqual(planPublish([tab(48)], state), []);
+  assert.equal(planPublish([tab(55)], state)[0].seq, 3);
+});
+
+test('incremental authorization: a state entry from before first_amount republishes nothing on upgrade', () => {
+  const old = new Map([['t1', { seq: 1, fp: 'AUTHORIZED||0.00', captured_amount: null, tip_amount: null }]]);
+  assert.deepEqual(planPublish([row({ status: 'AUTHORIZED', amount: 48 })], old), []);
+  assert.equal(fingerprint(row({ amount: 48 }), {}, {}, 48), 'APPROVED||0.00');
+  assert.equal(fingerprint(row({ amount: 48 }), {}, {}, 40), 'APPROVED||0.00|amt:48.00');
+});

@@ -110,6 +110,14 @@
     {
       "key": "d9Refund",
       "value": ""
+    },
+    {
+      "key": "i4Tab",
+      "value": ""
+    },
+    {
+      "key": "i4Auth",
+      "value": ""
     }
   ],
   "item": [
@@ -2548,6 +2556,233 @@
                 "exec": [
                   "pm.test('HTTP 400', () => pm.response.to.have.status(400));",
                   "pm.test('names capture_mode', () => pm.expect(pm.response.json().error).to.include('Unsupported capture_mode'));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "4b Incremental auth (open tab)",
+      "description": "Runs once per Newman run. A $40 tab raised by $15 with an incremental 0100/0110 (DE4 = the increment, DE37 + DE38 of the tab, no DE55); the capture tolerance then uses the new total, so a $60 capture (over the original $48 limit) is accepted. A captured tab can't be incremented.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.info.iteration > 0) { pm.execution.skipRequest(); }"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "Open tab $40 (preauth)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/process",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "process"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"card_number\": \"4111111111111111\",\n  \"exp_date\": \"{{exp_date}}\",\n  \"cvv\": \"123\",\n  \"amount\": 40.00,\n  \"capture_mode\": \"preauth\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200, AUTHORIZED', () => { pm.response.to.have.status(200); pm.expect(b.status).to.eql('AUTHORIZED'); });",
+                  "pm.collectionVariables.set('i4Tab', b.transaction_id);",
+                  "pm.collectionVariables.set('i4Auth', b.iso8583_response.fields['38'].value);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Increment $15 -> incremental 0100/0110, total 55",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{i4Tab}}/incremental",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{i4Tab}}",
+                "incremental"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"amount\": 15.00\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "const q = b.iso8583, r = b.iso8583_response || { fields: {} };",
+                  "pm.test('HTTP 200, approved, total 55, original 40', () => { pm.response.to.have.status(200); pm.expect(b.success).to.eql(true); pm.expect(b.authorized_total).to.eql(55); pm.expect(b.original_amount).to.eql(40); });",
+                  "pm.test('0100: DE4 = increment, DE38 = the tab auth code, bitmap 703800000CC08000', () => { pm.expect(q.mti).to.eql('0100'); pm.expect(q.fields['4'].value).to.eql('000000001500'); pm.expect(q.fields['38'].value).to.eql(pm.collectionVariables.get('i4Auth')); pm.expect(q.bitmap).to.eql('703800000CC08000'); });",
+                  "pm.test('no DE55 or DE22 (card not present)', () => { pm.expect(q.fields).to.not.have.property('55'); pm.expect(q.fields).to.not.have.property('22'); });",
+                  "pm.test('0110 DE39 00 with a new DE38', () => { pm.expect(r.mti).to.eql('0110'); pm.expect(r.fields['39'].value).to.eql('00'); pm.expect(r.fields['38'].value).to.not.eql(pm.collectionVariables.get('i4Auth')); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Capture $50 + $10 tip -> accepted on the new total",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{i4Tab}}/capture",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{i4Tab}}",
+                "capture"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"amount\": 50.00,\n  \"tip_amount\": 10.00\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200, CAPTURED 60, authorized 55', () => { pm.response.to.have.status(200); pm.expect(b.status).to.eql('CAPTURED'); pm.expect(b.captured_amount).to.eql(60); pm.expect(b.authorized_amount).to.eql(55); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "List incrementals",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{i4Tab}}/incrementals",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{i4Tab}}",
+                "incrementals"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const b = pm.response.json();",
+                  "pm.test('HTTP 200, one approved increment of 15', () => { pm.response.to.have.status(200); pm.expect(b.incrementals.length).to.eql(1); pm.expect(b.incrementals[0].increment_amount).to.eql(15); pm.expect(b.incrementals[0].approved).to.eql(true); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Increment the captured tab -> 422",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/{{i4Tab}}/incremental",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "{{i4Tab}}",
+                "incremental"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"amount\": 5.00\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 422, only an open tab', () => { pm.response.to.have.status(422); pm.expect(pm.response.json().status).to.eql('CAPTURED'); });"
                 ]
               }
             }

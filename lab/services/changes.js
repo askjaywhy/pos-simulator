@@ -18,10 +18,19 @@ const num = (v) => (v === undefined || v === null || v === '' ? null : Number(v)
 
 // Settlement only extends the fingerprint once something has settled, so an unsettled
 // transaction keeps its v2 fingerprint and upgrading the producer republishes nothing.
-function fingerprint(row, money = {}, settle = {}) {
+// The same rule for the authorized amount: an incremental authorization raises an open tab's
+// amount, and the fingerprint gains `|amt:<amount>` only once the amount differs from the one
+// first published (firstAmount). A state entry from before this change has no first amount, so
+// nothing is republished on upgrade.
+function fingerprint(row, money = {}, settle = {}, firstAmount = null) {
   const captured = num(money.captured_amount);
   const refunded = num(money.refunded_amount) || 0;
-  const base = `${row.status}|${captured === null ? '' : captured.toFixed(2)}|${refunded.toFixed(2)}`;
+  let base = `${row.status}|${captured === null ? '' : captured.toFixed(2)}|${refunded.toFixed(2)}`;
+  const amount = num(row.amount);
+  const first = num(firstAmount);
+  if (first !== null && amount !== null && Math.round(amount * 100) !== Math.round(first * 100)) {
+    base += `|amt:${amount.toFixed(2)}`;
+  }
   const batchId = settle.batch_id || '';
   const refundsSettled = num(settle.refunds_settled_amount) || 0;
   return batchId || refundsSettled ? `${base}|${batchId}|${refundsSettled.toFixed(2)}` : base;
@@ -50,7 +59,7 @@ function settlementIndex(batches) {
 }
 
 // rows: simulator history rows, oldest first. state: Map id -> { seq, fp, captured_amount, tip_amount,
-// batch_id, batch_no, settled_at, refunds_settled_amount }.
+// first_amount, batch_id, batch_no, settled_at, refunds_settled_amount }.
 // moneyById: Map id -> { captured_amount, tip_amount, refunded_amount } (missing = none known).
 // settleById: settlementIndex() of the batches new in this poll (missing = nothing new settled).
 // Returns [{ row, seq, eventType, money, settle, fp }] to publish, in order. Does not mutate state.
@@ -73,9 +82,10 @@ function planPublish(rows, state, moneyById = new Map(), settleById = new Map())
       settled_at: inc.settled_at ?? (prev && prev.settled_at) ?? null,
       refunds_settled_amount: (prevRefunds + Math.round((inc.refunds_settled_inc || 0) * 100)) / 100,
     };
-    const fp = fingerprint(row, money, settle);
-    if (!prev) out.push({ row, seq: 1, eventType: 'card.transaction', money, settle, fp });
-    else if (prev.fp !== fp) out.push({ row, seq: prev.seq + 1, eventType: 'card.transaction.updated', money, settle, fp });
+    const firstAmount = prev ? (prev.first_amount ?? null) : num(row.amount);
+    const fp = fingerprint(row, money, settle, firstAmount);
+    if (!prev) out.push({ row, seq: 1, eventType: 'card.transaction', money, settle, fp, firstAmount });
+    else if (prev.fp !== fp) out.push({ row, seq: prev.seq + 1, eventType: 'card.transaction.updated', money, settle, fp, firstAmount });
   }
   return out;
 }
@@ -91,6 +101,7 @@ function applyPublished(state, published, maxEntries = 1000) {
       fp: p.fp,
       captured_amount: p.money.captured_amount ?? null,
       tip_amount: p.money.tip_amount ?? null,
+      ...(p.firstAmount !== undefined && p.firstAmount !== null ? { first_amount: p.firstAmount } : {}),
       ...(s.batch_id || s.refunds_settled_amount
         ? { batch_id: s.batch_id ?? null, batch_no: s.batch_no ?? null, settled_at: s.settled_at ?? null,
             refunds_settled_amount: s.refunds_settled_amount || 0 }

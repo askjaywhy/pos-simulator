@@ -32,6 +32,9 @@ page-object UI test layer for this simulator. These rules bind all of them.
   `POST /api/transactions/:id/capture {tip_amount, amount}` → 0220/0230 (DE54 tip), `CAPTURED`.
   Tolerance `TIP_TOLERANCE_PCT` (env, default 20; `preauth-capture.spec.js` (24) assumes 20).
   Refund allowed on `CAPTURED` (cap = captured total); reversal of `AUTHORIZED` voids the tab.
+  Incremental auth (2026-12-14, spec `incremental-auth`): `POST /api/transactions/:id/incremental
+  {amount}` on an `AUTHORIZED` tab → 0100/0110; an approval raises `transactions.amount` to the new
+  total (block 59, prepaid 51 decline and change nothing). A tab without increments is unchanged.
   The message `Only APPROVED transactions can be refunded` is pinned by `refunds.spec.js` and
   `SimulatorApiTest`: keep it for every status other than AUTHORIZED/CAPTURED. The default sale
   response must not gain keys (`apdu-trace.spec.js` `DEFAULT_KEYS`).
@@ -66,7 +69,9 @@ page-object UI test layer for this simulator. These rules bind all of them.
   transaction it settled (`batch_id`, `batch_no`, `settled_at`, `refunds_settled_amount`). The
   fingerprint only grows for settled rows (unsettled = v2 fingerprint; a unit test pins it). Published
   batch ids live in the producer state file (`batches`). Postgres: `settlement_batches`,
-  `settlement_items` (UNIQUE item_type, ref_id). `verify` v7 = 51 checks; producer unit tests 16.
+  `settlement_items` (UNIQUE item_type, ref_id). `verify` v8 = 54 checks (F: incremental auth); producer unit tests 18. The fingerprint gains
+  `|amt:` only once a tab's amount differs from the first published one (`first_amount` in state),
+  and the Postgres upsert now updates `amount`.
 
 ## Test cards (from `backend/server.js` TEST_CARDS and the UI dropdown)
 | Card (mask in output) | Brand | Expected |

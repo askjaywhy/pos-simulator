@@ -510,6 +510,25 @@ class SimulatorApiTest {
     }
 
     @Test
+    @DisplayName("incremental authorization raises an open tab's hold; capture tolerance uses the new total")
+    void incrementalAuthRaisesTab() {
+        Map<String, Object> tab = Api.payment(Cards.VISA, 40.00, MERCHANT);
+        tab.put("capture_mode", "preauth");
+        String id = given().spec(Api.pos()).body(tab).when().post("/transactions/process")
+                .then().statusCode(200).body("status", equalTo("AUTHORIZED")).extract().path("transaction_id");
+        given().spec(Api.pos()).body(Map.of("amount", 15.00)).when().post("/transactions/{id}/incremental", id)
+                .then().statusCode(200)
+                .body("success", equalTo(true))
+                .body("authorized_total", equalTo(55))
+                .body("iso8583.mti", equalTo("0100"))
+                .body("iso8583.fields.'4'.value", equalTo("000000001500"))
+                .body("iso8583_response.fields.'39'.value", equalTo("00"));
+        given().spec(Api.pos()).body(Map.of("amount", 50.00, "tip_amount", 10.00))
+                .when().post("/transactions/{id}/capture", id)
+                .then().statusCode(200).body("status", equalTo("CAPTURED")).body("captured_amount", equalTo(60));
+    }
+
+    @Test
     @DisplayName("a refunded transaction cannot be reversed (409)")
     void refundedNotReversible() {
         String id = Api.pay(Cards.VISA, 30.00, MERCHANT).path("transaction_id");

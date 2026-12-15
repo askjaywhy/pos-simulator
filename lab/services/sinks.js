@@ -79,7 +79,8 @@ const MIGRATION = `
   ON CONFLICT (code) DO NOTHING;`;
 
 // A newer version (higher seq) replaces an older one; a replayed older version is ignored.
-// amount and txn_time stay as first published (the original sale / authorization).
+// txn_time stays as first published. amount follows the newest version: it only changes when an
+// incremental authorization raises an open tab's hold (the new authorized total).
 const UPSERT = `
   INSERT INTO card_transactions
     (id, txn_time, card_masked, card_brand, amount, currency, merchant_id,
@@ -89,6 +90,7 @@ const UPSERT = `
   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
           CASE WHEN $18 > 1 THEN now() END, $19,$20,$21,$22)
   ON CONFLICT (id) DO UPDATE SET
+     amount = EXCLUDED.amount,
      status = EXCLUDED.status,
      response_code = EXCLUDED.response_code,
      response_text = EXCLUDED.response_text,
